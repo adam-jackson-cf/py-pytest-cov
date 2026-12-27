@@ -1,0 +1,126 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-typecheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - run: uv sync --frozen
+      - name: Lint with ruff
+        run: uv run ruff check src tests
+      - name: Type-check with mypy --strict
+        run: uv run mypy --strict src tests
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.12", "3.13", "3.14"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+      - run: uv sync --frozen
+      - name: Run unit tests and live coverage.py differential parity
+        run: uv run pytest -v -m "not corpus"
+
+  build-and-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - run: uv sync --frozen
+      - name: Build sdist and wheel
+        run: uv build
+      - name: Check distribution metadata with twine
+        run: uv run twine check --strict dist/*
+      - name: Verify wheel and sdist contents
+        run: |
+          uv run python - <<'PY'
+          import tarfile, zipfile
+          from pathlib import Path
+
+          whl = next(Path("dist").glob("py_pytest_cov-*.whl"))
+          with zipfile.ZipFile(whl) as zf:
+              names = set(zf.namelist())
+              assert "py_pytest_cov/py.typed" in names, "Missing py.typed in wheel"
+              assert any(n.endswith("licenses/LICENSE") for n in names), "Missing LICENSE in wheel"
+              assert any(n.endswith("licenses/THIRD_PARTY_NOTICES.md") for n in names), "Missing THIRD_PARTY_NOTICES.md in wheel"
+              assert not any("HANDOFF.md" in n for n in names), "HANDOFF.md leaked into wheel"
+
+          sdist = next(Path("dist").glob("py_pytest_cov-*.tar.gz"))
+          with tarfile.open(sdist, "r:gz") as tf:
+              names = tf.getnames()
+              assert any(n.endswith("/LICENSE") for n in names), "Missing LICENSE in sdist"
+              assert any(n.endswith("/THIRD_PARTY_NOTICES.md") for n in names), "Missing THIRD_PARTY_NOTICES.md in sdist"
+              assert any(n.endswith("/README.md") for n in names), "Missing README.md in sdist"
+              assert any(n.endswith("/CHANGELOG.md") for n in names), "Missing CHANGELOG.md in sdist"
+              assert not any("HANDOFF.md" in n for n in names), "HANDOFF.md leaked into sdist"
+          print("Archive verification passed:", whl.name, sdist.name)
+          PY
+      - name: Isolated --no-deps wheel and sdist smoke tests
+        run: |
+          set -euo pipefail
+          for dist_file in dist/py_pytest_cov-*.whl dist/py_pytest_cov-*.tar.gz; do
+            TMP_VENV="$(mktemp -d)"
+            uv venv --no-project --python 3.12 "${TMP_VENV}"
+            uv pip install --python "${TMP_VENV}/bin/python" --no-deps "${dist_file}"
+            "${TMP_VENV}/bin/py-pytest-cov" --version
+            "${TMP_VENV}/bin/python" -c '
+          import sqlite3, tempfile
+          from pathlib import Path
+          import py_pytest_cov
+
+          with tempfile.TemporaryDirectory() as td:
+              root = Path(td)
+              pkg = root / "src" / "demo"
+              pkg.mkdir(parents=True)
+              mod = pkg / "calc.py"
+              mod.write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+              db = root / ".coverage"
+              con = sqlite3.connect(db)
+              con.executescript(
+                  "CREATE TABLE coverage_schema (version integer);"
+                  "CREATE TABLE meta (key text, value text, unique(key));"
+                  "CREATE TABLE file (id integer primary key, path text, unique(path));"
+                  "CREATE TABLE context (id integer primary key, context text, unique(context));"
+                  "CREATE TABLE line_bits (file_id integer, context_id integer, numbits blob);"
+              )
+              con.execute("INSERT INTO coverage_schema VALUES (7)")
+              con.execute("INSERT INTO meta VALUES (\"has_arcs\", \"0\")")
+              con.execute("INSERT INTO file VALUES (1, ?)", (str(mod),))
+              con.execute("INSERT INTO context VALUES (1, \"\")")
+              con.execute("INSERT INTO line_bits VALUES (1, 1, ?)", (py_pytest_cov.nums_to_numbits([1, 2]),))
+              con.commit()
+              con.close()
+              rep = py_pytest_cov.analyze_repository(root)
+              assert rep.mode == "runtime" and rep.summary.coverage_pct == 100.0
+          '
+            rm -rf "${TMP_VENV}"
+          done

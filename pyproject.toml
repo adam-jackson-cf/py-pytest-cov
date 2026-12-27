@@ -1,0 +1,104 @@
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "py-pytest-cov"
+dynamic = ["version"]
+description = "Zero-dependency pure-Python 3.12+ coverage.py / pytest-cov artifact, config, and AST reachability analyzer"
+readme = { file = "README.md", content-type = "text/markdown" }
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+requires-python = ">=3.12"
+authors = [{ name = "Adam Jackson", email = "adam.jackson@createfuture.com" }]
+maintainers = [{ name = "Adam Jackson", email = "adam.jackson@createfuture.com" }]
+keywords = [
+    "coverage",
+    "coverage.py",
+    "pytest-cov",
+    "test-coverage",
+    "ast",
+    "cobertura",
+    "lcov",
+    "static-analysis",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.scripts]
+py-pytest-cov = "py_pytest_cov.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/adam-jackson-cf/py-pytest-cov"
+Repository = "https://github.com/adam-jackson-cf/py-pytest-cov"
+Issues = "https://github.com/adam-jackson-cf/py-pytest-cov/issues"
+Changelog = "https://github.com/adam-jackson-cf/py-pytest-cov/blob/main/CHANGELOG.md"
+
+[dependency-groups]
+dev = [
+    "coverage>=7.6.0",
+    "mypy>=1.14.0",
+    "pytest>=8.3.0",
+    "ruff>=0.9.0",
+    "twine>=6.1.0",
+]
+
+[tool.hatch.version]
+path = "src/py_pytest_cov/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/py_pytest_cov"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src/py_pytest_cov",
+    "/tests",
+    "/docs",
+    "/checks",
+    "/LICENSE",
+    "/THIRD_PARTY_NOTICES.md",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/pyproject.toml",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["py_pytest_cov", "tests"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+warn_unused_ignores = true
+mypy_path = "src"
+packages = ["py_pytest_cov"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+    "corpus: differential and structural parity tests against local Python corpus repositories",
+    "oracle: live differential parity tests against upstream coverage.py",
+]

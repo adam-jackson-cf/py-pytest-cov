@@ -1,0 +1,331 @@
+"""High-level repository coverage and AST reachability analyzer."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Sequence
+from dataclasses import replace
+from pathlib import Path
+
+from .config import is_in_source_scope, load_coverage_config
+from .models import (
+    AnalysisDiagnostics,
+    CoverageConfig,
+    CoverageMode,
+    CoverageReport,
+    FileCoverage,
+    FileStatus,
+    summarize_files,
+)
+from .parsers import (
+    merge_reports,
+    parse_cobertura_xml,
+    parse_coverage_json,
+    parse_lcov,
+)
+from .reachability import SKIP_DIRS, analyze_repository_reachability
+from .sqlite_reader import combine_coverage_sqlite
+
+_WELL_KNOWN_ARTIFACT_NAMES: tuple[str, ...] = (
+    "coverage.json",
+    "coverage-summary.json",
+    "coverage.xml",
+    "cobertura.xml",
+    "lcov.info",
+)
+
+
+def _is_sqlite_coverage_file(path: Path) -> bool:
+    """Sniff SQLite magic header so `.coverage` / `.coverage.*` shards are recognized safely."""
+    if not path.is_file():
+        return False
+    try:
+        with path.open("rb") as fh:
+            header = fh.read(16)
+        return header == b"SQLite format 3\x00"
+    except OSError:
+        return False
+
+
+def discover_coverage_artifacts(
+    repo_root: Path,
+    *,
+    config: CoverageConfig | None = None,
+    max_depth: int = 3,
+) -> list[Path]:
+    """Discover runtime coverage artifacts in ``repo_root`` (root + monorepo subpackages).
+
+    Discovers:
+    - Configured ``data_file`` (default ``.coverage``) and parallel shards ``.coverage.*``
+    - ``coverage.json``, ``coverage-summary.json``, ``coverage.xml``, ``cobertura.xml``, ``lcov.info``
+    """
+    root = repo_root.resolve()
+    found: list[Path] = []
+    seen: set[Path] = set()
+
+    def add_if_valid(p: Path) -> None:
+        rp = p.resolve()
+        if rp not in seen and rp.is_file():
+            seen.add(rp)
+            found.append(rp)
+
+    # Check configured data_file first
+    if config and config.data_file:
+        df = Path(config.data_file)
+        if not df.is_absolute():
+            df = (config.config_root or root) / df
+        if _is_sqlite_coverage_file(df):
+            add_if_valid(df)
+
+    root_depth = len(root.parts)
+    for dirpath, dirnames, filenames in os.walk(root):
+        cur = Path(dirpath)
+        depth = len(cur.parts) - root_depth
+        if depth >= max_depth:
+            dirnames[:] = []
+        else:
+            dirnames[:] = [
+                d for d in dirnames if d not in SKIP_DIRS and not d.endswith(".egg-info")
+            ]
+
+        for fname in sorted(filenames):
+            cand = cur / fname
+            if fname == ".coverage" or fname.startswith(".coverage."):
+                if _is_sqlite_coverage_file(cand):
+                    add_if_valid(cand)
+            elif fname in _WELL_KNOWN_ARTIFACT_NAMES:
+                add_if_valid(cand)
+
+    return found
+
+
+def _load_artifacts(
+    artifacts: Sequence[Path],
+    *,
+    repo_root: Path,
+    config: CoverageConfig,
+    apply_filters: bool,
+) -> tuple[CoverageReport | None, list[str]]:
+    """Parse and combine heterogeneous coverage artifacts (.coverage SQLite, JSON, XML, LCOV)."""
+    sqlite_paths: list[Path] = []
+    other_paths: list[Path] = []
+    warnings: list[str] = []
+
+    for p in artifacts:
+        if _is_sqlite_coverage_file(p):
+            sqlite_paths.append(p)
+        else:
+            other_paths.append(p)
+
+    reports: list[CoverageReport] = []
+
+    if sqlite_paths:
+        reports.append(
+            combine_coverage_sqlite(
+                sqlite_paths,
+                config=config,
+                repo_root=repo_root,
+                apply_filters=apply_filters,
+            )
+        )
+
+    for p in other_paths:
+        suffix = p.suffix.lower()
+        try:
+            if suffix == ".json":
+                reports.append(parse_coverage_json(p, repo_root=repo_root, config=config))
+            elif suffix == ".xml":
+                reports.append(parse_cobertura_xml(p, repo_root=repo_root, config=config))
+            elif suffix == ".info" or p.name.endswith("lcov.info"):
+                reports.append(parse_lcov(p, repo_root=repo_root, config=config))
+            else:
+                warnings.append(f"Unrecognized coverage artifact format skipped: {p}")
+        except Exception as exc:
+            warnings.append(f"Failed to parse coverage artifact '{p}': {exc}")
+
+    if not reports:
+        return None, warnings
+
+    merged = merge_reports(reports)
+    return merged, warnings
+
+
+def analyze_repository(
+    repo_root: Path | str,
+    *,
+    artifacts: Sequence[Path | str] | None = None,
+    config: CoverageConfig | None = None,
+    config_file: Path | str | None = None,
+    apply_config_filters: bool = True,
+    include_reachability: bool = True,
+) -> CoverageReport:
+    """Analyze a Python repository using runtime coverage artifacts and/or AST reachability.
+
+    Strict epistemic separation:
+    - Runtime line/branch percentages (`coverage_pct`) are ONLY reported for files
+      measured in real runtime artifacts (`status="measured"`).
+    - Files outside an artifact's `source`/`include` scope — or when no runtime
+      artifact exists — remain `status="unmeasured"` with `coverage_pct=None`
+      (NEVER fabricated as `0% critical` or fake static percentages!).
+    - Non-executable files (empty, docstring-only, pure re-export `__init__.py`,
+      `.pyi` stubs) are marked `status="non_executable"` and excluded from
+      executable production denominators.
+    """
+    root = Path(repo_root).resolve()
+    eff_config = (
+        config
+        if config is not None
+        else load_coverage_config(root, config_file=config_file)
+    )
+
+    if artifacts is not None:
+        artifact_paths = [
+            (Path(a) if Path(a).is_absolute() else (root / a)).resolve()
+            for a in artifacts
+        ]
+    else:
+        artifact_paths = discover_coverage_artifacts(root, config=eff_config)
+
+    runtime_report: CoverageReport | None = None
+    extra_warnings: list[str] = []
+    if artifact_paths:
+        runtime_report, extra_warnings = _load_artifacts(
+            artifact_paths,
+            repo_root=root,
+            config=eff_config,
+            apply_filters=apply_config_filters,
+        )
+
+    reach_result = analyze_repository_reachability(root) if include_reachability else None
+
+    # Build unified per-file records preserving strict epistemic separation.
+    measured_by_path: dict[str, FileCoverage] = (
+        runtime_report.file_map() if runtime_report is not None else {}
+    )
+    records: list[FileCoverage] = []
+    seen_paths: set[str] = set()
+
+    if reach_result is not None:
+        for rel in sorted(reach_result.files):
+            disc = reach_result.files[rel]
+            reach_info = reach_result.reachability.get(rel)
+            measured = measured_by_path.get(rel)
+
+            if measured is not None:
+                # Runtime measured file! Attach static role & reachability metadata.
+                records.append(
+                    replace(
+                        measured,
+                        role=disc.role,
+                        reachability=reach_info,
+                    )
+                )
+                seen_paths.add(rel)
+                continue
+
+            # Not in runtime artifact (or no runtime artifact at all)
+            if disc.role == "production":
+                if disc.is_non_executable:
+                    records.append(
+                        FileCoverage(
+                            path=rel,
+                            role="production",
+                            status="non_executable",
+                            coverage_pct=None,
+                            statement_coverage_pct=None,
+                            branch_coverage_pct=None,
+                            reachability=reach_info,
+                            classification_reason=disc.non_executable_reason or "non_executable",
+                        )
+                    )
+                else:
+                    in_scope = is_in_source_scope(rel, eff_config, root)
+                    reason = (
+                        "outside_coverage_source_scope"
+                        if runtime_report is not None and not in_scope
+                        else (
+                            "unmeasured_in_partial_artifact"
+                            if runtime_report is not None
+                            else disc.classification_reason
+                        )
+                    )
+                    records.append(
+                        FileCoverage(
+                            path=rel,
+                            role="production",
+                            status="unmeasured",
+                            coverage_pct=None,
+                            statement_coverage_pct=None,
+                            branch_coverage_pct=None,
+                            reachability=reach_info,
+                            classification_reason=reason,
+                        )
+                    )
+                seen_paths.add(rel)
+            else:
+                # Test, test_helper, migration, benchmark, docs, example, script, .pyi
+                status: FileStatus = (
+                    "non_executable" if disc.role == "non_executable" else "unmeasured"
+                )
+                records.append(
+                    FileCoverage(
+                        path=rel,
+                        role=disc.role,
+                        status=status,
+                        coverage_pct=None,
+                        statement_coverage_pct=None,
+                        branch_coverage_pct=None,
+                        classification_reason=disc.classification_reason,
+                    )
+                )
+                seen_paths.add(rel)
+
+    # Add any measured files not seen in static walk (e.g., remapped or external paths)
+    for rel, measured in sorted(measured_by_path.items()):
+        if rel not in seen_paths:
+            records.append(measured)
+
+    records.sort(key=lambda r: r.path)
+    files_tuple = tuple(records)
+
+    has_measured = any(f.status == "measured" for f in files_tuple)
+    has_unmeasured_prod = any(
+        f.status == "unmeasured" and f.role == "production" for f in files_tuple
+    )
+
+    mode: CoverageMode
+    if has_measured and has_unmeasured_prod:
+        mode = "hybrid"
+    elif has_measured:
+        mode = "runtime"
+    else:
+        mode = "static_reachability"
+
+    has_arcs = runtime_report.summary.has_arcs if runtime_report is not None else False
+    summary = summarize_files(files_tuple, has_arcs=has_arcs)
+
+    # Combine diagnostics
+    all_warnings: list[str] = list(extra_warnings)
+    if runtime_report is not None:
+        all_warnings.extend(runtime_report.diagnostics.warnings)
+
+    if reach_result is not None:
+        base_diag = reach_result.diagnostics
+        diagnostics = replace(
+            base_diag,
+            warnings=tuple(dict.fromkeys((*base_diag.warnings, *all_warnings))),
+        )
+    else:
+        diagnostics = AnalysisDiagnostics(warnings=tuple(dict.fromkeys(all_warnings)))
+
+    return CoverageReport(
+        mode=mode,
+        files=files_tuple,
+        summary=summary,
+        repo_root=root,
+        artifacts=runtime_report.artifacts if runtime_report is not None else (),
+        config=eff_config,
+        format_source=runtime_report.format_source if runtime_report is not None else "static_ast",
+        coverage_version=runtime_report.coverage_version if runtime_report is not None else None,
+        diagnostics=diagnostics,
+    )
