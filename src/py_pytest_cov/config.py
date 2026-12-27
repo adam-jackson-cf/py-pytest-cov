@@ -330,13 +330,14 @@ def remap_path_with_config(
                     norm = candidate
                     break
 
-    # Normalize absolute paths under repo_root to repo-relative POSIX paths.
+    # Normalize absolute paths (native or POSIX/Docker/CI paths on Windows) to repo-relative POSIX paths.
     if root is not None:
         raw_p = Path(norm)
-        if raw_p.is_absolute():
-            rel = _relativize_posix(raw_p, root)
-            if rel != norm:
-                return rel
+        if raw_p.is_absolute() or norm.startswith("/"):
+            if raw_p.is_absolute():
+                rel = _relativize_posix(raw_p, root)
+                if rel != norm:
+                    return rel
             # Also try CI container prefixes like /github/workspace/<rel> or /app/<rel>
             remapped = _strip_ci_prefix(norm, root)
             if remapped is not None:
