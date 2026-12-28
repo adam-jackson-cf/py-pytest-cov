@@ -2,6 +2,12 @@
 
 All notable changes to `py-pytest-cov` are documented in this file.
 
+## [0.1.3] - 2026-12-28
+
+### Fixed
+- `discover_coverage_artifacts`: skip symlinked files and directories and enforce `repo_root` containment before sniffing SQLite headers or returning candidate artifact paths.
+- `load_coverage_config`: tolerate non-UTF-8 config files (`UnicodeDecodeError`) and malformed TOML `precision`/`fail_under` values (rejecting booleans for `fail_under` and falling back cleanly instead of aborting).
+
 ## [0.1.2] - 2026-12-28
 
 ### Fixed

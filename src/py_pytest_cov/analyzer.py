@@ -37,7 +37,7 @@ _WELL_KNOWN_ARTIFACT_NAMES: tuple[str, ...] = (
 
 def _is_sqlite_coverage_file(path: Path) -> bool:
     """Sniff SQLite magic header so `.coverage` / `.coverage.*` shards are recognized safely."""
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         return False
     try:
         with path.open("rb") as fh:
@@ -45,6 +45,19 @@ def _is_sqlite_coverage_file(path: Path) -> bool:
         return header == b"SQLite format 3\x00"
     except OSError:
         return False
+
+
+def _resolve_contained_non_symlink(candidate: Path, root: Path) -> Path | None:
+    """Return resolved file path iff candidate is not a symlink and stays strictly within root."""
+    try:
+        if candidate.is_symlink():
+            return None
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        return None
+    if not resolved.is_file() or not resolved.is_relative_to(root):
+        return None
+    return resolved
 
 
 def discover_coverage_artifacts(
@@ -58,43 +71,51 @@ def discover_coverage_artifacts(
     Discovers:
     - Configured ``data_file`` (default ``.coverage``) and parallel shards ``.coverage.*``
     - ``coverage.json``, ``coverage-summary.json``, ``coverage.xml``, ``cobertura.xml``, ``lcov.info``
+
+    Symlinked files/directories and paths resolving outside ``repo_root`` are skipped
+    before any file content is read.
     """
     root = repo_root.resolve()
     found: list[Path] = []
     seen: set[Path] = set()
 
-    def add_if_valid(p: Path) -> None:
-        rp = p.resolve()
-        if rp not in seen and rp.is_file():
-            seen.add(rp)
-            found.append(rp)
+    def add_if_contained(p: Path, *, require_sqlite: bool = False) -> None:
+        safe = _resolve_contained_non_symlink(p, root)
+        if safe is None or safe in seen:
+            return
+        if require_sqlite and not _is_sqlite_coverage_file(safe):
+            return
+        seen.add(safe)
+        found.append(safe)
 
-    # Check configured data_file first
+    # Check configured data_file first (strictly contained, non-symlink)
     if config and config.data_file:
         df = Path(config.data_file)
         if not df.is_absolute():
             df = (config.config_root or root) / df
-        if _is_sqlite_coverage_file(df):
-            add_if_valid(df)
+        add_if_contained(df, require_sqlite=True)
 
     root_depth = len(root.parts)
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         cur = Path(dirpath)
         depth = len(cur.parts) - root_depth
         if depth >= max_depth:
             dirnames[:] = []
         else:
             dirnames[:] = [
-                d for d in dirnames if d not in SKIP_DIRS and not d.endswith(".egg-info")
+                d
+                for d in dirnames
+                if d not in SKIP_DIRS
+                and not d.endswith(".egg-info")
+                and not (cur / d).is_symlink()
             ]
 
         for fname in sorted(filenames):
             cand = cur / fname
             if fname == ".coverage" or fname.startswith(".coverage."):
-                if _is_sqlite_coverage_file(cand):
-                    add_if_valid(cand)
+                add_if_contained(cand, require_sqlite=True)
             elif fname in _WELL_KNOWN_ARTIFACT_NAMES:
-                add_if_valid(cand)
+                add_if_contained(cand, require_sqlite=False)
 
     return found
 

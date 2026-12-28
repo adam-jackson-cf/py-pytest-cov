@@ -86,10 +86,34 @@ def _parse_ini_int(raw: str | None, default: int = 0) -> int:
         return default
 
 
+def _parse_toml_int(val: Any, default: int = 0) -> int:
+    if type(val) is int:
+        return val
+    if isinstance(val, str):
+        try:
+            return int(val.strip())
+        except ValueError:
+            return default
+    return default
+
+
+def _parse_toml_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        try:
+            return float(val.strip())
+        except ValueError:
+            return None
+    return None
+
+
 def _load_toml_config(path: Path) -> CoverageConfig | None:
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError):
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError):
         return None
 
     tool = data.get("tool")
@@ -135,8 +159,7 @@ def _load_toml_config(path: Path) -> CoverageConfig | None:
         if vals:
             paths[str(k)] = vals
 
-    fail_under_raw = report.get("fail_under")
-    fail_under = float(fail_under_raw) if isinstance(fail_under_raw, (int, float)) else None
+    fail_under = _parse_toml_float(report.get("fail_under"))
 
     return CoverageConfig(
         config_path=path.resolve(),
@@ -157,7 +180,7 @@ def _load_toml_config(path: Path) -> CoverageConfig | None:
         partial_branches=partial_branches,
         partial_always=DEFAULT_PARTIAL_ALWAYS,
         fail_under=fail_under,
-        precision=int(report.get("precision", 0)),
+        precision=_parse_toml_int(report.get("precision"), 0),
         show_missing=bool(report.get("show_missing", False)),
         skip_covered=bool(report.get("skip_covered", False)),
         skip_empty=bool(report.get("skip_empty", False)),
@@ -171,7 +194,7 @@ def _load_ini_config(path: Path, *, prefix: str) -> CoverageConfig | None:
     try:
         text = path.read_text(encoding="utf-8")
         parser.read_string(text)
-    except (OSError, configparser.Error):
+    except (OSError, UnicodeDecodeError, configparser.Error, ValueError):
         return None
 
     run_sec = f"{prefix}run"

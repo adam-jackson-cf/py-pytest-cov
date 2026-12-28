@@ -205,3 +205,27 @@ def test_load_coverage_config_rejects_symlink_and_relative_escape(tmp_path: Path
     else:
         raise AssertionError("Expected ValueError for escaping relative config_file")
 
+
+def test_load_coverage_config_tolerates_non_utf8_and_malformed_values(tmp_path: Path) -> None:
+    # Non-UTF-8 .coveragerc and setup.cfg should fall back cleanly to valid pyproject.toml
+    (tmp_path / ".coveragerc").write_bytes(b"\xff\xfe[run]\ninvalid\x80\x81\n")
+    (tmp_path / "setup.cfg").write_bytes(b"\xff\xfe[coverage:run]\n")
+    (tmp_path / "pyproject.toml").write_text(
+        """
+[tool.coverage.run]
+branch = true
+
+[tool.coverage.report]
+fail_under = true
+precision = "not-an-int"
+""",
+        encoding="utf-8",
+    )
+
+    cfg = load_coverage_config(tmp_path)
+    assert cfg.config_path == (tmp_path / "pyproject.toml").resolve()
+    assert cfg.branch is True
+    assert cfg.fail_under is None
+    assert cfg.precision == 0
+
+

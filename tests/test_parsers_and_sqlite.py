@@ -9,8 +9,10 @@ from pathlib import Path
 import pytest
 
 from py_pytest_cov import (
+    CoverageConfig,
     UnsafeXmlError,
     combine_coverage_sqlite,
+    discover_coverage_artifacts,
     format_text_report,
     merge_reports,
     numbits_to_nums,
@@ -405,5 +407,33 @@ def test_parse_coverage_sqlite_enforces_strict_repo_root_containment(
     for f in fmap.values():
         assert f.classification_reason == "source_missing_fallback"
         assert f.statements_total == 1  # Only executed line count from DB, not 3/4 lines from disk!
+
+
+def test_discover_coverage_artifacts_skips_symlinks_and_outside_data_file(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    # Valid external artifacts that symlinks / data_file try to pull in
+    ext_db = outside / ".coverage"
+    _create_synthetic_sqlite(ext_db, {str(outside / "a.py"): [1]})
+    ext_json = outside / "coverage.json"
+    ext_json.write_text('{"files": {}}', encoding="utf-8")
+
+    # Valid internal artifact
+    in_json = repo / "coverage.json"
+    in_json.write_text('{"files": {}}', encoding="utf-8")
+
+    try:
+        (repo / ".coverage").symlink_to(ext_db)
+        (repo / "sub").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        return  # Windows without symlink privileges
+
+    cfg = CoverageConfig(config_root=repo, data_file="../outside/.coverage")
+    found = discover_coverage_artifacts(repo, config=cfg)
+    assert found == [in_json.resolve()]
+
 
 
