@@ -2,6 +2,12 @@
 
 All notable changes to `py-pytest-cov` are documented in this file.
 
+## [0.3.0] - 2026-12-28
+
+### Added
+- Opt-in runtime coverage collection hook: `collect_coverage(...)`, `detect_python_coverage_command(...)`, `CoverageCollectionResult`, and `run_tests: bool = False` (plus `timeout_seconds` and `runner_command`) on `analyze_repository(...)` and `py-pytest-cov analyze --run-tests`.
+- Strictly opt-in (`run_tests=False` by default), writes coverage SQLite/JSON/cache files only to a temporary directory (zero untracked artifacts left in target repo), and fails closed with structured warnings (`coverage_pct=None`) when the runner is missing, times out, or fails.
+
 ## [0.2.0] - 2026-12-28
 
 ### Added

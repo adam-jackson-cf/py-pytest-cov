@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -119,6 +120,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ana.add_argument("--config", default=None, help="Explicit coverage config file")
     p_ana.add_argument("--no-config-filters", action="store_true", help="Ignore include/omit filters from coverage config")
     p_ana.add_argument("--no-reachability", action="store_true", help="Skip static AST reachability graph")
+    p_ana.add_argument("--run-tests", action="store_true", help="Opt-in: run Python test suite with coverage into a temp dir when no artifact exists")
+    p_ana.add_argument("--timeout", type=float, default=300.0, help="Timeout in seconds for opt-in --run-tests (default: 300)")
+    p_ana.add_argument("--runner-cmd", default=None, help="Optional custom command override for --run-tests (parsed with shlex, executed with shell=False)")
     p_ana.add_argument("--show-missing", "-m", action="store_true", help="Show missing line ranges in text report")
     p_ana.add_argument("--json", dest="fmt", action="store_const", const="enaible-json", default="text", help="Emit unified Enaible JSON format")
     p_ana.add_argument("--coverage-json", dest="fmt", action="store_const", const="coverage-json", help="Emit coverage.py JSON format")
@@ -233,12 +237,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.command == "analyze":
             root = Path(args.repo).resolve()
+            runner_cmd = shlex.split(args.runner_cmd) if args.runner_cmd else None
             report = analyze_repository(
                 root,
                 artifacts=args.artifact,
                 config_file=args.config,
                 apply_config_filters=not args.no_config_filters,
                 include_reachability=not args.no_reachability,
+                run_tests=args.run_tests,
+                timeout_seconds=args.timeout,
+                runner_command=runner_cmd,
             )
             _emit_report(report, fmt=args.fmt, show_missing=args.show_missing, output_path=args.output)
             threshold = args.fail_under

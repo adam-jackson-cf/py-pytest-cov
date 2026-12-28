@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 from .analyzer import analyze_repository, discover_coverage_artifacts
 from .ast_analyzer import SourceAnalysis, analyze_python_statements
@@ -41,6 +41,12 @@ from .reachability import (
     analyze_repository_reachability,
     compute_static_reachability,
 )
+from .runner import (
+    DEFAULT_RUNNER_TIMEOUT_SECONDS,
+    CoverageCollectionResult,
+    collect_coverage,
+    detect_python_coverage_command,
+)
 from .sqlite_reader import (
     combine_coverage_sqlite,
     numbits_to_nums,
@@ -52,7 +58,9 @@ __all__ = [
     "DEFAULT_EXCLUDE_LINES",
     "DEFAULT_PARTIAL_ALWAYS",
     "DEFAULT_PARTIAL_BRANCHES",
+    "DEFAULT_RUNNER_TIMEOUT_SECONDS",
     "AnalysisDiagnostics",
+    "CoverageCollectionResult",
     "CoverageConfig",
     "CoverageMode",
     "CoverageReport",
@@ -70,8 +78,10 @@ __all__ = [
     "analyze_python_statements",
     "analyze_repository",
     "analyze_repository_reachability",
+    "collect_coverage",
     "combine_coverage_sqlite",
     "compute_static_reachability",
+    "detect_python_coverage_command",
     "discover_coverage_artifacts",
     "file_matches_config_filters",
     "format_text_report",

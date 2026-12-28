@@ -24,6 +24,7 @@ from .parsers import (
     parse_lcov,
 )
 from .reachability import SKIP_DIRS, analyze_repository_reachability
+from .runner import DEFAULT_RUNNER_TIMEOUT_SECONDS, collect_coverage
 from .sqlite_reader import combine_coverage_sqlite
 
 _WELL_KNOWN_ARTIFACT_NAMES: tuple[str, ...] = (
@@ -179,6 +180,9 @@ def analyze_repository(
     config_file: Path | str | None = None,
     apply_config_filters: bool = True,
     include_reachability: bool = True,
+    run_tests: bool = False,
+    timeout_seconds: float = DEFAULT_RUNNER_TIMEOUT_SECONDS,
+    runner_command: Sequence[str] | None = None,
 ) -> CoverageReport:
     """Analyze a Python repository using runtime coverage artifacts and/or AST reachability.
 
@@ -191,6 +195,10 @@ def analyze_repository(
     - Non-executable files (empty, docstring-only, pure re-export `__init__.py`,
       `.pyi` stubs) are marked `status="non_executable"` and excluded from
       executable production denominators.
+    - Test execution is strictly opt-in (`run_tests=False` by default). When
+      ``run_tests=True`` and no existing artifact is found, tests run into a
+      temporary directory and fail closed with diagnostic warnings on error or
+      timeout.
     """
     root = Path(repo_root).resolve()
     eff_config = (
@@ -216,6 +224,16 @@ def analyze_repository(
             config=eff_config,
             apply_filters=apply_config_filters,
         )
+    elif run_tests:
+        collected = collect_coverage(
+            root,
+            config=eff_config,
+            timeout_seconds=timeout_seconds,
+            command=runner_command,
+            apply_config_filters=apply_config_filters,
+        )
+        extra_warnings.extend(collected.warnings)
+        runtime_report = collected.report
 
     reach_result = analyze_repository_reachability(root) if include_reachability else None
 
