@@ -47,7 +47,12 @@ def _is_sqlite_file(path: Path) -> bool:
         return False
 
 
-def _probe_python_modules(python_exe: Path | str, modules: Sequence[str]) -> bool:
+def _probe_python_modules(
+    python_exe: Path | str,
+    modules: Sequence[str],
+    *,
+    warnings: list[str] | None = None,
+) -> bool:
     """Check whether ``python_exe`` can import all specified modules without mutating state."""
     imports = "; ".join(f"import {m}" for m in modules)
     try:
@@ -59,6 +64,13 @@ def _probe_python_modules(python_exe: Path | str, modules: Sequence[str]) -> boo
             check=False,
         )
         return proc.returncode == 0
+    except subprocess.TimeoutExpired:
+        if warnings is not None:
+            warnings.append(
+                f"Coverage runner probe timed out after {_PROBE_TIMEOUT_SECONDS}s "
+                f"for interpreter '{python_exe}' (checking {', '.join(modules)})."
+            )
+        return False
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -115,12 +127,13 @@ def detect_python_coverage_command(
     data_file: Path,
     pytest_cache: Path,
     config: CoverageConfig | None = None,
+    warnings: list[str] | None = None,
 ) -> tuple[tuple[str, ...], str]:
     """Detect an available Python test+coverage command without installing dependencies.
 
     Detection order:
     1. Repo-local virtualenv (``.venv`` / ``venv``) with ``coverage`` + ``pytest`` (or ``pytest-cov``).
-    2. ``uv run --no-sync`` when ``uv`` is on PATH and ``pyproject.toml`` / ``uv.lock`` exists.
+    2. ``uv run --no-sync`` when ``uv`` is on PATH and a repo-local ``.venv`` already exists.
     3. Active Python interpreter (``sys.executable``) with ``coverage`` + ``pytest`` (or ``pytest-cov``).
     """
     cov_args = _build_coverage_run_args(data_file, pytest_cache, config)
@@ -129,9 +142,9 @@ def detect_python_coverage_command(
     # 1. Repo-local virtualenv
     venv_py = _find_repo_venv_python(repo_root)
     if venv_py is not None:
-        if _probe_python_modules(venv_py, ("coverage", "pytest")):
+        if _probe_python_modules(venv_py, ("coverage", "pytest"), warnings=warnings):
             return (str(venv_py), "-m", "coverage", *cov_args), "venv_coverage"
-        if _probe_python_modules(venv_py, ("pytest", "pytest_cov")):
+        if _probe_python_modules(venv_py, ("pytest", "pytest_cov"), warnings=warnings):
             return (str(venv_py), *pcov_args), "venv_pytest_cov"
 
     # 2. `uv run --no-sync` ONLY when a repo-local `.venv` already exists
@@ -161,13 +174,19 @@ def detect_python_coverage_command(
                     "coverage",
                     *cov_args,
                 ), "uv_coverage"
+        except subprocess.TimeoutExpired:
+            if warnings is not None:
+                warnings.append(
+                    f"Coverage runner probe timed out after {_PROBE_TIMEOUT_SECONDS}s "
+                    "for 'uv run --no-sync'."
+                )
         except (OSError, subprocess.SubprocessError):
             pass
 
     # 3. Active Python interpreter (`sys.executable`)
-    if _probe_python_modules(sys.executable, ("coverage", "pytest")):
+    if _probe_python_modules(sys.executable, ("coverage", "pytest"), warnings=warnings):
         return (sys.executable, "-m", "coverage", *cov_args), "sys_coverage"
-    if _probe_python_modules(sys.executable, ("pytest", "pytest_cov")):
+    if _probe_python_modules(sys.executable, ("pytest", "pytest_cov"), warnings=warnings):
         return (sys.executable, *pcov_args), "sys_pytest_cov"
 
     return (), "missing"
@@ -281,6 +300,7 @@ def collect_coverage(
         data_file = tmp_dir / ".coverage"
         pytest_cache = tmp_dir / "pytest_cache"
 
+        probe_warnings: list[str] = []
         if command is not None:
             if not command or any(not isinstance(arg, str) or not arg for arg in command):
                 return CoverageCollectionResult(
@@ -299,6 +319,7 @@ def collect_coverage(
                 data_file=data_file,
                 pytest_cache=pytest_cache,
                 config=eff_config,
+                warnings=probe_warnings,
             )
             if not cmd:
                 return CoverageCollectionResult(
@@ -306,6 +327,7 @@ def collect_coverage(
                     command=(),
                     returncode=None,
                     warnings=(
+                        *probe_warnings,
                         "Opt-in coverage collection could not find a Python coverage runner "
                         "(checked repo venv, uv --no-sync, and active Python coverage/pytest).",
                     ),
@@ -323,7 +345,7 @@ def collect_coverage(
                 f"{src_dir}{os.pathsep}{existing_pp}" if existing_pp else str(src_dir)
             )
 
-        warnings: list[str] = []
+        warnings: list[str] = list(probe_warnings)
         try:
             proc = subprocess.run(
                 list(cmd),
@@ -340,6 +362,7 @@ def collect_coverage(
                 command=cmd,
                 returncode=None,
                 warnings=(
+                    *warnings,
                     f"Opt-in coverage runner timed out after {timeout_seconds}s: {' '.join(cmd)}",
                 ),
                 timed_out=True,
@@ -350,7 +373,10 @@ def collect_coverage(
                 report=None,
                 command=cmd,
                 returncode=None,
-                warnings=(f"Opt-in coverage runner failed to start ({exc}): {' '.join(cmd)}",),
+                warnings=(
+                    *warnings,
+                    f"Opt-in coverage runner failed to start ({exc}): {' '.join(cmd)}",
+                ),
                 runner_kind=runner_kind,
             )
 

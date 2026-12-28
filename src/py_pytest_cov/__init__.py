@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 from .analyzer import analyze_repository, discover_coverage_artifacts
 from .ast_analyzer import SourceAnalysis, analyze_python_statements

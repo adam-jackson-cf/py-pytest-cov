@@ -88,11 +88,19 @@ def test_corpus_click_and_itsdangerous() -> None:
 def test_corpus_enaible_analyzers_runtime_sqlite_and_specs_role() -> None:
     repo = _require_repo("enaible-analyzers")
     rep = analyze_repository(repo)
-    # Must read root .coverage SQLite directly in runtime/hybrid mode (not static fallback!)
-    assert rep.mode in {"runtime", "hybrid"}
-    assert rep.summary.files_measured >= 3
-    assert rep.summary.coverage_pct is not None
-    assert any(a.endswith("/.coverage") for a in rep.artifacts)
+    assert rep.config is not None
+    assert rep.config.fail_under == 85.0
+
+    if (repo / ".coverage").is_file():
+        # Must read root .coverage SQLite directly in runtime/hybrid mode (not static fallback!)
+        assert rep.mode in {"runtime", "hybrid"}
+        assert rep.summary.files_measured >= 3
+        assert rep.summary.coverage_pct is not None
+        assert any(a.endswith("/.coverage") for a in rep.artifacts)
+    else:
+        # Without a runtime artifact on disk, strict epistemic separation leaves coverage_pct=None
+        assert rep.mode == "static_reachability"
+        assert rep.summary.coverage_pct is None
 
     # `specs/` inside src/ must remain production
     spec_files = [

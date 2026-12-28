@@ -436,4 +436,45 @@ def test_discover_coverage_artifacts_skips_symlinks_and_outside_data_file(tmp_pa
     assert found == [in_json.resolve()]
 
 
+def test_discover_coverage_artifacts_finds_deep_monorepo_and_warns_when_pruned(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "monorepo"
+    deep_api = repo / "services" / "domain" / "payments" / "api"
+    deep_api.mkdir(parents=True)
+    deep_json = deep_api / "coverage.json"
+    deep_json.write_text(
+        json.dumps(
+            {
+                "meta": {"format": 3, "branch_coverage": False},
+                "files": {
+                    "services/domain/payments/api/app.py": {
+                        "executed_lines": [1, 2],
+                        "missing_lines": [],
+                        "summary": {"num_statements": 2, "covered_lines": 2},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (deep_api / "app.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
+
+    # Default max_depth=None discovers deep monorepo artifacts cleanly with no warnings
+    default_warnings: list[str] = []
+    found_all = discover_coverage_artifacts(repo, warnings=default_warnings)
+    assert found_all == [deep_json.resolve()]
+    assert default_warnings == []
+
+    # Explicit max_depth=2 prunes deeper dirs and emits a clear diagnostic warning
+    pruned_warnings: list[str] = []
+    found_pruned = discover_coverage_artifacts(repo, max_depth=2, warnings=pruned_warnings)
+    assert found_pruned == []
+    assert any("max_depth=2" in w and "pruned" in w for w in pruned_warnings)
+
+    with pytest.raises(ValueError, match="max_depth"):
+        discover_coverage_artifacts(repo, max_depth=-1)
+
+
+
 

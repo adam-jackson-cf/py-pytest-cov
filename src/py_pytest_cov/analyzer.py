@@ -65,7 +65,8 @@ def discover_coverage_artifacts(
     repo_root: Path,
     *,
     config: CoverageConfig | None = None,
-    max_depth: int = 3,
+    max_depth: int | None = None,
+    warnings: list[str] | None = None,
 ) -> list[Path]:
     """Discover runtime coverage artifacts in ``repo_root`` (root + monorepo subpackages).
 
@@ -73,12 +74,19 @@ def discover_coverage_artifacts(
     - Configured ``data_file`` (default ``.coverage``) and parallel shards ``.coverage.*``
     - ``coverage.json``, ``coverage-summary.json``, ``coverage.xml``, ``cobertura.xml``, ``lcov.info``
 
-    Symlinked files/directories and paths resolving outside ``repo_root`` are skipped
-    before any file content is read.
+    By default (``max_depth=None``), walks the full repository tree while pruning
+    standard skip directories (``SKIP_DIRS``), ``*.egg-info``, and symlinked
+    directories/files. When a caller explicitly sets ``max_depth`` and deeper
+    non-skipped directories are pruned, appends a diagnostic warning to ``warnings``
+    if provided.
     """
+    if max_depth is not None and max_depth < 0:
+        raise ValueError("max_depth must be >= 0 or None")
+
     root = repo_root.resolve()
     found: list[Path] = []
     seen: set[Path] = set()
+    pruned_dirs = 0
 
     def add_if_contained(p: Path, *, require_sqlite: bool = False) -> None:
         safe = _resolve_contained_non_symlink(p, root)
@@ -100,16 +108,18 @@ def discover_coverage_artifacts(
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         cur = Path(dirpath)
         depth = len(cur.parts) - root_depth
-        if depth >= max_depth:
+        eligible_dirs = [
+            d
+            for d in dirnames
+            if d not in SKIP_DIRS
+            and not d.endswith(".egg-info")
+            and not (cur / d).is_symlink()
+        ]
+        if max_depth is not None and depth >= max_depth:
+            pruned_dirs += len(eligible_dirs)
             dirnames[:] = []
         else:
-            dirnames[:] = [
-                d
-                for d in dirnames
-                if d not in SKIP_DIRS
-                and not d.endswith(".egg-info")
-                and not (cur / d).is_symlink()
-            ]
+            dirnames[:] = eligible_dirs
 
         for fname in sorted(filenames):
             cand = cur / fname
@@ -117,6 +127,13 @@ def discover_coverage_artifacts(
                 add_if_contained(cand, require_sqlite=True)
             elif fname in _WELL_KNOWN_ARTIFACT_NAMES:
                 add_if_contained(cand, require_sqlite=False)
+
+    if pruned_dirs > 0 and warnings is not None and max_depth is not None:
+        noun = "directory" if pruned_dirs == 1 else "directories"
+        warnings.append(
+            f"Coverage artifact discovery stopped at max_depth={max_depth}; "
+            f"pruned {pruned_dirs} deeper {noun}."
+        )
 
     return found
 
@@ -207,23 +224,27 @@ def analyze_repository(
         else load_coverage_config(root, config_file=config_file)
     )
 
+    discovery_warnings: list[str] = []
     if artifacts is not None:
         artifact_paths = [
             (Path(a) if Path(a).is_absolute() else (root / a)).resolve()
             for a in artifacts
         ]
     else:
-        artifact_paths = discover_coverage_artifacts(root, config=eff_config)
+        artifact_paths = discover_coverage_artifacts(
+            root, config=eff_config, warnings=discovery_warnings
+        )
 
     runtime_report: CoverageReport | None = None
-    extra_warnings: list[str] = []
+    extra_warnings: list[str] = list(discovery_warnings)
     if artifact_paths:
-        runtime_report, extra_warnings = _load_artifacts(
+        runtime_report, load_warnings = _load_artifacts(
             artifact_paths,
             repo_root=root,
             config=eff_config,
             apply_filters=apply_config_filters,
         )
+        extra_warnings.extend(load_warnings)
     elif run_tests:
         collected = collect_coverage(
             root,

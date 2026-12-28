@@ -2,6 +2,12 @@
 
 All notable changes to `py-pytest-cov` are documented in this file.
 
+## [0.3.1] - 2026-12-28
+
+### Fixed
+- `discover_coverage_artifacts`: removed the silent `max_depth=3` default cap (now `max_depth: int | None = None`, discovering artifacts at any depth while honoring skip dirs and symlink containment) and emit a diagnostic warning whenever an explicit `max_depth` prunes deeper directories.
+- `detect_python_coverage_command` & `collect_coverage`: record diagnostic warnings when candidate Python/uv interpreter probes time out instead of silently swallowing `TimeoutExpired`.
+
 ## [0.3.0] - 2026-12-28
 
 ### Added

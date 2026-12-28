@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -11,6 +12,7 @@ import pytest
 from py_pytest_cov import (
     analyze_repository,
     collect_coverage,
+    detect_python_coverage_command,
 )
 from py_pytest_cov.cli import main
 
@@ -211,3 +213,31 @@ def test_cli_analyze_opt_in_run_tests(
     data = json.loads(capsys.readouterr().out)
     assert data["summary"]["files_measured"] >= 1
     assert data["summary"]["coverage_pct"] is not None
+
+
+def test_probe_timeout_records_diagnostic_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_sample_repo(tmp_path)
+
+    def _always_timeout(*args: object, **kwargs: object) -> object:
+        raise subprocess.TimeoutExpired(cmd=["python", "-c", "import coverage"], timeout=10.0)
+
+    monkeypatch.setattr("py_pytest_cov.runner.subprocess.run", _always_timeout)
+
+    probe_warnings: list[str] = []
+    cmd, kind = detect_python_coverage_command(
+        repo,
+        data_file=tmp_path / ".coverage",
+        pytest_cache=tmp_path / "cache",
+        warnings=probe_warnings,
+    )
+    assert cmd == ()
+    assert kind == "missing"
+    assert any("probe timed out" in w for w in probe_warnings)
+
+    rep = analyze_repository(repo, run_tests=True)
+    assert rep.mode == "static_reachability"
+    assert rep.summary.coverage_pct is None
+    assert any("probe timed out" in w for w in rep.diagnostics.warnings)
+
