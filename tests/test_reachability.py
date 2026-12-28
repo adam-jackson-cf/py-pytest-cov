@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from py_pytest_cov import analyze_repository
+import pytest
+
+from py_pytest_cov import (
+    analyze_repository,
+    analyze_repository_reachability,
+    compute_static_reachability,
+)
 
 
 def test_facade_reexport_and_src_init_stripping(tmp_path: Path) -> None:
@@ -159,3 +165,84 @@ def test_component_mirror_no_cross_component_fps_and_dynamic_harnesses(tmp_path:
     assert "component_mirror_async_setup" in rep.diagnostics.harness_paradigms
     assert rep.diagnostics.pytester_test_files == 1
     assert rep.diagnostics.unlinked_test_files == 0
+
+
+def test_analyze_repository_reachability_skips_symlinks_and_escaping_paths(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "src" / "app").mkdir(parents=True)
+    (repo / "src" / "app" / "real.py").write_text("def ok() -> int:\n    return 1\n", encoding="utf-8")
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret_file = outside / "secret.py"
+    secret_file.write_text("SECRET = 42\n", encoding="utf-8")
+
+    try:
+        (repo / "src" / "app" / "escape_file.py").symlink_to(secret_file)
+        (repo / "src" / "app" / "escape_dir").symlink_to(outside, target_is_directory=True)
+        (repo / "src" / "app" / "internal_alias.py").symlink_to(repo / "src" / "app" / "real.py")
+    except OSError:
+        return  # Windows without symlink privileges
+
+    result = analyze_repository_reachability(repo)
+    assert "src/app/real.py" in result.files
+    assert "src/app/escape_file.py" not in result.files
+    assert "src/app/escape_dir/secret.py" not in result.files
+    assert "src/app/internal_alias.py" not in result.files
+
+
+def test_compute_static_reachability_in_memory_and_transitive_depth() -> None:
+    prod_texts = {
+        "packages/core/src/mylib/__init__.py": (
+            "from ._lvl1 import Client\n"
+            "__all__ = ['Client']\n"
+        ),
+        "packages/core/src/mylib/_lvl1.py": (
+            "from ._lvl2 import Transport\n"
+            "class Client:\n"
+            "    pass\n"
+        ),
+        "packages/core/src/mylib/_lvl2.py": (
+            "from ._lvl3 import Socket\n"
+            "class Transport:\n"
+            "    pass\n"
+        ),
+        "packages/core/src/mylib/_lvl3.py": (
+            "class Socket:\n"
+            "    pass\n"
+        ),
+        "packages/core/src/mylib/submod.py": "def fn() -> int:\n    return 1\n",
+        "packages/core/src/mylib/unused.py": "def dead() -> None:\n    pass\n",
+    }
+    test_texts = {
+        "packages/core/tests/test_client.py": (
+            "import mylib\n"
+            "from mylib import submod\n"
+            "def test_ok():\n"
+            "    assert mylib.Client and submod.fn() == 1\n"
+        ),
+    }
+
+    # Default max_transitive_depth=3 reaches _lvl1 (hop 1), _lvl2 (hop 2), _lvl3 (hop 3)
+    r3 = compute_static_reachability(prod_texts, test_texts, max_transitive_depth=3)
+    assert r3["packages/core/src/mylib/submod.py"].level == "direct_import"
+    assert r3["packages/core/src/mylib/_lvl1.py"].level == "facade_reexport"
+    assert r3["packages/core/src/mylib/_lvl2.py"].level == "facade_reexport"
+    assert r3["packages/core/src/mylib/_lvl3.py"].level == "facade_reexport"
+    assert r3["packages/core/src/mylib/unused.py"].reached is False
+
+    # Depth 1 stops after _lvl1
+    r1 = compute_static_reachability(prod_texts, test_texts, max_transitive_depth=1)
+    assert r1["packages/core/src/mylib/_lvl1.py"].reached is True
+    assert r1["packages/core/src/mylib/_lvl2.py"].reached is False
+    assert r1["packages/core/src/mylib/_lvl3.py"].reached is False
+
+    # Depth 0 disables transitive re-export expansion completely (only direct imports remain)
+    r0 = compute_static_reachability(prod_texts, test_texts, max_transitive_depth=0)
+    assert r0["packages/core/src/mylib/__init__.py"].level == "direct_import"
+    assert r0["packages/core/src/mylib/submod.py"].level == "direct_import"
+    assert r0["packages/core/src/mylib/_lvl1.py"].reached is False
+
+    with pytest.raises(ValueError, match="max_transitive_depth"):
+        compute_static_reachability(prod_texts, test_texts, max_transitive_depth=-1)
+

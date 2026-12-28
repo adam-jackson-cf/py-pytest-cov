@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import os
 from collections import defaultdict, deque
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -116,7 +117,7 @@ def _is_test_dir_part(part: str) -> bool:
     return low in _TEST_DIR_NAMES or low.endswith(_TEST_DIR_SUFFIXES)
 
 
-def _find_src_roots(repo_root: Path, rel_paths: list[str]) -> list[str]:
+def _find_src_roots(rel_paths: list[str]) -> list[str]:
     """Discover all `src/` and nested `*/src/` package roots in the repository."""
     src_roots: set[str] = set()
     for rel in rel_paths:
@@ -474,74 +475,30 @@ def _test_mirror_key(test_rel: str) -> tuple[tuple[str, ...], str] | None:
     return subdirs, target_stem
 
 
-def analyze_repository_reachability(repo_root: Path | str) -> RepoReachabilityResult:
-    """Scan all Python files in ``repo_root`` and compute AST-accurate reachability."""
-    root = Path(repo_root).resolve()
+def _normalize_rel_posix(path: str) -> str:
+    norm = path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
 
-    # Step 1: Discover all .py and .pyi files quickly via os.walk.
-    # Skip hidden dot-directories (e.g. .git, .venv, .cache/uv, .agents):
-    # Python package names cannot start with `.`.
-    rel_paths: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [
-            d
-            for d in dirnames
-            if not d.startswith(".") and d not in SKIP_DIRS and not d.endswith(".egg-info")
-        ]
-        rel_dir = os.path.relpath(dirpath, root)
-        prefix = "" if rel_dir == "." else rel_dir.replace(os.sep, "/") + "/"
-        for fname in filenames:
-            if fname.endswith(".py") or fname.endswith(".pyi"):
-                rel_paths.append(prefix + fname)
 
-    rel_paths.sort()
-    src_roots = _find_src_roots(root, rel_paths)
-
-    # Step 2: Parse every Python file with stdlib `ast.parse`
-    discovered: dict[str, DiscoveredFile] = {}
+def _build_reachability_result(
+    discovered: dict[str, DiscoveredFile],
+    src_roots: list[str],
+    unreadable_files: list[str],
+    *,
+    max_transitive_depth: int | None = None,
+) -> RepoReachabilityResult:
+    """Build AST import, facade, harness, and mirror reachability graph from discovered files."""
     module_to_paths: dict[str, set[str]] = defaultdict(set)
     # Component index for strict component-mirror matching (e.g. homeassistant/components/<comp>/**)
     component_prod_paths: dict[str, set[str]] = defaultdict(set)
     # Scoped mirror index: (subdir_tuple, stem) -> set[prod_rel_path]
     scoped_prod_index: dict[tuple[tuple[str, ...], str], set[str]] = defaultdict(set)
     top_level_pkg_prod_index: dict[str, set[str]] = defaultdict(set)
-    unreadable_files: list[str] = []
 
-    for rel in rel_paths:
-        abs_p = root / rel
-        sroot = _inside_src_root(rel, src_roots)
-        role, reason = _classify_file_role(rel, sroot)
-        mod_name, top_pkg = _compute_module_name(rel, sroot)
-
-        disc = DiscoveredFile(
-            rel_path=rel,
-            abs_path=abs_p,
-            role=role,
-            classification_reason=reason,
-            module_name=mod_name,
-            package_root=sroot,
-            top_package=top_pkg,
-        )
-
-        if not rel.endswith(".pyi"):
-            try:
-                text = abs_p.read_text(encoding="utf-8", errors="replace")
-                tree = ast.parse(text, filename=rel)
-                _inspect_ast(disc, tree)
-            except (OSError, SyntaxError, ValueError):
-                disc.unreadable = True
-                unreadable_files.append(rel)
-
-            # Re-classify test helper files inside tests/ that actually contain test functions
-            if disc.role == "test_helper" and disc.has_test_defs and not rel.endswith("conftest.py"):
-                disc.role = "test"
-                disc.classification_reason = "test_file_with_defs"
-        else:
-            disc.is_non_executable = True
-            disc.non_executable_reason = "type_stub_pyi"
-
-        discovered[rel] = disc
-
+    for rel, disc in discovered.items():
+        mod_name = disc.module_name
         # Index production & docs_src modules into the module graph
         if mod_name and disc.role in {"production", "docs"}:
             module_to_paths[mod_name].add(rel)
@@ -589,56 +546,71 @@ def analyze_repository_reachability(repo_root: Path | str) -> RepoReachabilityRe
             if priv_mod in module_to_paths and priv_mod != mod:
                 private_graph[mod].add(priv_mod)
 
-    # Memoized transitive closure over facade + private helper graph
+    # Memoized bounded transitive closure over facade + private helper graph
     facade_closure_cache: dict[str, set[str]] = {}
 
-    def expand_facade(start_mod: str) -> set[str]:
-        cached = facade_closure_cache.get(start_mod)
-        if cached is not None:
-            return cached
+    def expand_facade(start_mod: str, *, initial_depth: int = 1) -> set[str]:
+        if max_transitive_depth is not None and initial_depth > max_transitive_depth:
+            return set()
+        if initial_depth == 1:
+            cached = facade_closure_cache.get(start_mod)
+            if cached is not None:
+                return cached
         visited: set[str] = set()
-        queue: deque[str] = deque()
+        queue: deque[tuple[str, int]] = deque()
         for nxt in facade_graph.get(start_mod, ()):
             if nxt != start_mod:
-                queue.append(nxt)
+                queue.append((nxt, initial_depth))
         for nxt in private_graph.get(start_mod, ()):
             if nxt != start_mod:
-                queue.append(nxt)
+                queue.append((nxt, initial_depth))
         while queue:
-            cur = queue.popleft()
+            cur, depth = queue.popleft()
             if cur in visited:
                 continue
+            if max_transitive_depth is not None and depth > max_transitive_depth:
+                continue
             visited.add(cur)
+            next_depth = depth + 1
+            if max_transitive_depth is not None and next_depth > max_transitive_depth:
+                continue
             for nxt in facade_graph.get(cur, ()):
                 if nxt not in visited and nxt != start_mod:
-                    queue.append(nxt)
+                    queue.append((nxt, next_depth))
             for nxt in private_graph.get(cur, ()):
                 if nxt not in visited and nxt != start_mod:
-                    queue.append(nxt)
-        facade_closure_cache[start_mod] = visited
+                    queue.append((nxt, next_depth))
+        if initial_depth == 1:
+            facade_closure_cache[start_mod] = visited
         return visited
 
     private_closure_cache: dict[str, set[str]] = {}
 
     def expand_private(start_mod: str) -> set[str]:
+        if max_transitive_depth is not None and max_transitive_depth < 1:
+            return set()
         cached = private_closure_cache.get(start_mod)
         if cached is not None:
             return cached
         visited: set[str] = set()
-        queue: deque[str] = deque(private_graph.get(start_mod, ()))
+        queue: deque[tuple[str, int]] = deque((nxt, 1) for nxt in private_graph.get(start_mod, ()))
         while queue:
-            cur = queue.popleft()
+            cur, depth = queue.popleft()
             if cur in visited:
                 continue
+            if max_transitive_depth is not None and depth > max_transitive_depth:
+                continue
             visited.add(cur)
+            next_depth = depth + 1
+            if max_transitive_depth is not None and next_depth > max_transitive_depth:
+                continue
             for nxt in private_graph.get(cur, ()):
                 if nxt not in visited and nxt != start_mod:
-                    queue.append(nxt)
+                    queue.append((nxt, next_depth))
         private_closure_cache[start_mod] = visited
         return visited
 
     # Step 4: Link test files to production modules
-    # prod_rel_path -> list[TestLink]
     prod_links: dict[str, list[TestLink]] = defaultdict(list)
     prod_link_seen: dict[str, set[tuple[str, ReachabilityLevel]]] = defaultdict(set)
 
@@ -721,7 +693,7 @@ def analyze_repository_reachability(repo_root: Path | str) -> RepoReachabilityRe
                                     via_facade=submod,
                                 ):
                                     linked_any = True
-                    else:
+                    elif max_transitive_depth is None or max_transitive_depth >= 1:
                         # Check facade symbol re-export (`from httpx import Client` -> `httpx._client`)
                         sym_targets = symbol_graph.get((mod_str, name))
                         if sym_targets:
@@ -735,7 +707,7 @@ def analyze_repository_reachability(repo_root: Path | str) -> RepoReachabilityRe
                                         via_facade=mod_str,
                                     ):
                                         linked_any = True
-                                for nested in expand_facade(sym_mod):
+                                for nested in expand_facade(sym_mod, initial_depth=2):
                                     for target_p in module_to_paths.get(nested, ()):
                                         if add_link(
                                             target_p,
@@ -838,12 +810,9 @@ def analyze_repository_reachability(repo_root: Path | str) -> RepoReachabilityRe
         if disc.uses_pytester:
             pytester_test_files += 1
             harness_paradigms.add("pytester")
-            # Do not count pytester tests as unlinked; also attribute if mirrored
             linked_any = True
 
         # 4e. Strictly scoped directory-mirror matching (NEVER global cross-component stem matching!)
-        # Only run scoped mirroring when the test is NOT inside a component tree (already handled
-        # strictly by component_mirror above!) and only match exact relative subdirectory + stem.
         if comp_info is None:
             mirror_key = _test_mirror_key(test_rel)
             if mirror_key is not None:
@@ -854,8 +823,6 @@ def analyze_repository_reachability(repo_root: Path | str) -> RepoReachabilityRe
                         if add_link(target_p, test_rel, "scoped_mirror"):
                             linked_any = True
                 elif len(top_prod_packages) <= 3:
-                    # Top-level `tests/test_<stem>.py` -> only match top-level `<pkg>/<stem>.py`
-                    # in small single/few-package repos (never broad multi-component repos).
                     matched_prods = top_level_pkg_prod_index.get(target_stem, set())
                     if len(matched_prods) == 1:
                         for target_p in matched_prods:
@@ -917,4 +884,190 @@ def analyze_repository_reachability(repo_root: Path | str) -> RepoReachabilityRe
         files=discovered,
         reachability=reachability_map,
         diagnostics=diagnostics,
+    )
+
+
+def compute_static_reachability(
+    prod_texts: Mapping[str, str],
+    test_texts: Mapping[str, str],
+    *,
+    max_transitive_depth: int = 3,
+) -> dict[str, ReachabilityInfo]:
+    """Compute AST static reachability purely in memory from caller-supplied file texts.
+
+    Ideal for consumers that run their own centralized gitignore, exclusion, and symlink
+    file walker (such as ``enaible-analyzers``). Performs zero filesystem I/O.
+
+    Args:
+        prod_texts: Mapping of repo-relative POSIX paths to Python production source text.
+        test_texts: Mapping of repo-relative POSIX paths to Python test source text.
+        max_transitive_depth: Maximum transitive hops across ``__init__.py`` re-export
+            facades and top-level private helpers (default ``3``; ``0`` disables transitive
+            re-export expansion).
+
+    Returns:
+        Mapping of normalized production file paths to ``ReachabilityInfo`` records.
+    """
+    if max_transitive_depth < 0:
+        raise ValueError("max_transitive_depth must be >= 0")
+
+    norm_prod = {_normalize_rel_posix(k): v for k, v in prod_texts.items()}
+    norm_test = {_normalize_rel_posix(k): v for k, v in test_texts.items()}
+    all_paths = sorted(set(norm_prod) | set(norm_test))
+    src_roots = _find_src_roots(all_paths)
+
+    discovered: dict[str, DiscoveredFile] = {}
+    unreadable_files: list[str] = []
+
+    for rel in sorted(norm_prod):
+        text = norm_prod[rel]
+        sroot = _inside_src_root(rel, src_roots)
+        mod_name, top_pkg = _compute_module_name(rel, sroot)
+        disc = DiscoveredFile(
+            rel_path=rel,
+            abs_path=Path(rel),
+            role="production",
+            classification_reason="caller_supplied_production",
+            module_name=mod_name,
+            package_root=sroot,
+            top_package=top_pkg,
+        )
+        if rel.endswith(".pyi"):
+            disc.is_non_executable = True
+            disc.non_executable_reason = "type_stub_pyi"
+        else:
+            try:
+                tree = ast.parse(text, filename=rel)
+                _inspect_ast(disc, tree)
+            except (SyntaxError, ValueError):
+                disc.unreadable = True
+                unreadable_files.append(rel)
+        discovered[rel] = disc
+
+    for rel in sorted(norm_test):
+        if rel in discovered:
+            continue
+        text = norm_test[rel]
+        sroot = _inside_src_root(rel, src_roots)
+        mod_name, top_pkg = _compute_module_name(rel, sroot)
+        disc = DiscoveredFile(
+            rel_path=rel,
+            abs_path=Path(rel),
+            role="test",
+            classification_reason="caller_supplied_test",
+            module_name=mod_name,
+            package_root=sroot,
+            top_package=top_pkg,
+        )
+        if not rel.endswith(".pyi"):
+            try:
+                tree = ast.parse(text, filename=rel)
+                _inspect_ast(disc, tree)
+            except (SyntaxError, ValueError):
+                disc.unreadable = True
+                unreadable_files.append(rel)
+        discovered[rel] = disc
+
+    result = _build_reachability_result(
+        discovered,
+        src_roots,
+        unreadable_files,
+        max_transitive_depth=max_transitive_depth,
+    )
+    return result.reachability
+
+
+def analyze_repository_reachability(
+    repo_root: Path | str,
+    *,
+    max_transitive_depth: int | None = None,
+) -> RepoReachabilityResult:
+    """Scan Python files strictly contained within ``repo_root`` and compute AST reachability.
+
+    Skips hidden directories, symlinked directories, symlinked files, and any file
+    resolving outside ``repo_root``.
+    """
+    root = Path(repo_root).resolve()
+
+    # Step 1: Discover all contained, non-symlink .py and .pyi files via os.walk.
+    # Skip hidden dot-directories (e.g. .git, .venv, .cache/uv, .agents):
+    # Python package names cannot start with `.`.
+    rel_to_resolved: dict[str, Path] = {}
+    seen_real: set[Path] = set()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        cur = Path(dirpath)
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if not d.startswith(".")
+            and d not in SKIP_DIRS
+            and not d.endswith(".egg-info")
+            and not (cur / d).is_symlink()
+        ]
+        rel_dir = os.path.relpath(dirpath, root)
+        prefix = "" if rel_dir == "." else rel_dir.replace(os.sep, "/") + "/"
+        for fname in filenames:
+            if not (fname.endswith(".py") or fname.endswith(".pyi")):
+                continue
+            cand = cur / fname
+            if cand.is_symlink():
+                continue
+            try:
+                resolved = cand.resolve(strict=True)
+            except OSError:
+                continue
+            if not resolved.is_file() or not resolved.is_relative_to(root):
+                continue
+            if resolved in seen_real:
+                continue
+            seen_real.add(resolved)
+            rel_to_resolved[prefix + fname] = resolved
+
+    rel_paths = sorted(rel_to_resolved)
+    src_roots = _find_src_roots(rel_paths)
+
+    # Step 2: Parse every contained Python file with stdlib `ast.parse`
+    discovered: dict[str, DiscoveredFile] = {}
+    unreadable_files: list[str] = []
+
+    for rel in rel_paths:
+        abs_p = rel_to_resolved[rel]
+        sroot = _inside_src_root(rel, src_roots)
+        role, reason = _classify_file_role(rel, sroot)
+        mod_name, top_pkg = _compute_module_name(rel, sroot)
+
+        disc = DiscoveredFile(
+            rel_path=rel,
+            abs_path=abs_p,
+            role=role,
+            classification_reason=reason,
+            module_name=mod_name,
+            package_root=sroot,
+            top_package=top_pkg,
+        )
+
+        if not rel.endswith(".pyi"):
+            try:
+                text = abs_p.read_text(encoding="utf-8", errors="replace")
+                tree = ast.parse(text, filename=rel)
+                _inspect_ast(disc, tree)
+            except (OSError, SyntaxError, ValueError):
+                disc.unreadable = True
+                unreadable_files.append(rel)
+
+            # Re-classify test helper files inside tests/ that actually contain test functions
+            if disc.role == "test_helper" and disc.has_test_defs and not rel.endswith("conftest.py"):
+                disc.role = "test"
+                disc.classification_reason = "test_file_with_defs"
+        else:
+            disc.is_non_executable = True
+            disc.non_executable_reason = "type_stub_pyi"
+
+        discovered[rel] = disc
+
+    return _build_reachability_result(
+        discovered,
+        src_roots,
+        unreadable_files,
+        max_transitive_depth=max_transitive_depth,
     )

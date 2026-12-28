@@ -2,6 +2,14 @@
 
 All notable changes to `py-pytest-cov` are documented in this file.
 
+## [0.2.0] - 2026-12-28
+
+### Added
+- `compute_static_reachability(prod_texts, test_texts, *, max_transitive_depth=3)`: pure in-memory AST static reachability helper (zero filesystem I/O) for consumers with centralized file walkers and exclusion policies.
+
+### Fixed
+- `analyze_repository_reachability`: skip symlinked directories and files (`followlinks=False` + `is_symlink()` checks) and enforce strict `resolved.is_relative_to(repo_root)` containment before reading any Python source file.
+
 ## [0.1.3] - 2026-12-28
 
 ### Fixed

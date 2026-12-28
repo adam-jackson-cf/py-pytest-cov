@@ -42,7 +42,8 @@ Auto-discovers coverage artifacts and configuration in `REPO`, combines runtime 
 - `parse_lcov(path, *, repo_root=None, config=None) -> CoverageReport`
 - `merge_reports(reports) -> CoverageReport`
 - `analyze_python_statements(source, *, filename="<string>", exclude_lines=..., partial_branches=..., partial_always=...) -> SourceAnalysis`
-- `analyze_repository_reachability(repo_root) -> RepoReachabilityResult`
+- `analyze_repository_reachability(repo_root, *, max_transitive_depth=None) -> RepoReachabilityResult`
+- `compute_static_reachability(prod_texts, test_texts, *, max_transitive_depth=3) -> dict[str, ReachabilityInfo]`
 - `analyze_repository(repo_root, *, artifacts=None, config=None, config_file=None, apply_config_filters=True, include_reachability=True) -> CoverageReport`
 - `to_coverage_json(report) -> dict[str, Any]`
 - `to_enaible_json(report) -> dict[str, Any]`

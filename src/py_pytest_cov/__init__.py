@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.1.3"
+__version__ = "0.2.0"
 
 from .analyzer import analyze_repository, discover_coverage_artifacts
 from .ast_analyzer import SourceAnalysis, analyze_python_statements
@@ -36,7 +36,11 @@ from .parsers import (
     parse_coverage_json,
     parse_lcov,
 )
-from .reachability import RepoReachabilityResult, analyze_repository_reachability
+from .reachability import (
+    RepoReachabilityResult,
+    analyze_repository_reachability,
+    compute_static_reachability,
+)
 from .sqlite_reader import (
     combine_coverage_sqlite,
     numbits_to_nums,
@@ -67,6 +71,7 @@ __all__ = [
     "analyze_repository",
     "analyze_repository_reachability",
     "combine_coverage_sqlite",
+    "compute_static_reachability",
     "discover_coverage_artifacts",
     "file_matches_config_filters",
     "format_text_report",
