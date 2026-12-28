@@ -244,6 +244,20 @@ def _load_ini_config(path: Path, *, prefix: str) -> CoverageConfig | None:
     )
 
 
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:/(.*)$")
+
+
+def _contained_config_file(candidate: Path, root: Path) -> Path | None:
+    """Return resolved config path iff it exists and stays strictly within root."""
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        return None
+    if not resolved.is_file() or not resolved.is_relative_to(root):
+        return None
+    return resolved
+
+
 def load_coverage_config(
     repo_root: Path | str,
     *,
@@ -261,9 +275,15 @@ def load_coverage_config(
     root = Path(repo_root).resolve()
 
     if config_file is not None:
-        cfg_path = Path(config_file)
-        if not cfg_path.is_absolute():
-            cfg_path = (root / cfg_path).resolve()
+        cfg_input = Path(config_file)
+        if not cfg_input.is_absolute():
+            cfg_path = (root / cfg_input).resolve()
+            if not cfg_path.is_relative_to(root):
+                raise ValueError(
+                    f"Relative coverage config path escapes repo_root: '{config_file}'"
+                )
+        else:
+            cfg_path = cfg_input.resolve()
         if cfg_path.suffix == ".toml":
             loaded = _load_toml_config(cfg_path)
             return loaded if loaded is not None else CoverageConfig(config_path=cfg_path, config_root=cfg_path.parent)
@@ -278,16 +298,29 @@ def load_coverage_config(
         (root / "pyproject.toml", "toml"),
     ]
     for candidate, kind in candidates:
-        if not candidate.is_file():
+        safe_candidate = _contained_config_file(candidate, root)
+        if safe_candidate is None:
             continue
         if kind == "toml":
-            loaded = _load_toml_config(candidate)
+            loaded = _load_toml_config(safe_candidate)
         else:
-            loaded = _load_ini_config(candidate, prefix=kind.removeprefix("ini:"))
+            loaded = _load_ini_config(safe_candidate, prefix=kind.removeprefix("ini:"))
         if loaded is not None:
             return loaded
 
     return CoverageConfig(config_root=root)
+
+
+def _normalize_absolute_like(norm: str) -> tuple[str, bool]:
+    """Normalize `..` segments on POSIX or Windows drive paths and report if absolute-like."""
+    drive_match = _WINDOWS_DRIVE_RE.match(norm)
+    if drive_match is not None:
+        drive_prefix = norm[:2]
+        tail_norm = posixpath.normpath("/" + drive_match.group(1))
+        return f"{drive_prefix}{tail_norm}", True
+    if norm.startswith("/"):
+        return posixpath.normpath(norm), True
+    return norm, False
 
 
 def remap_path_with_config(
@@ -301,7 +334,7 @@ def remap_path_with_config(
     prefix, and subsequent entries are alternate prefixes (possibly containing `*`
     wildcards such as `*/site-packages` or `/github/workspace/*`) mapped onto it.
     """
-    norm = raw_path.replace("\\", "/")
+    norm, _ = _normalize_absolute_like(raw_path.replace("\\", "/"))
     root = repo_root.resolve() if repo_root is not None else (config.config_root if config else None)
 
     if config and config.paths:
@@ -318,27 +351,35 @@ def remap_path_with_config(
                         if canonical_prefix and matched_suffix
                         else (canonical_prefix or matched_suffix)
                     )
-                    candidate = posixpath.normpath(candidate)
+                    candidate, _ = _normalize_absolute_like(candidate)
+                    if not candidate.startswith("/") and not _WINDOWS_DRIVE_RE.match(candidate):
+                        candidate = posixpath.normpath(candidate)
                     if root is not None:
                         cand_path = Path(candidate)
-                        if not cand_path.is_absolute():
-                            abs_cand = (root / cand_path).resolve()
-                            if abs_cand.exists():
-                                return _relativize_posix(abs_cand, root)
-                        elif cand_path.exists():
-                            return _relativize_posix(cand_path.resolve(), root)
+                        try:
+                            abs_cand = (
+                                cand_path.resolve(strict=True)
+                                if cand_path.is_absolute()
+                                else (root / cand_path).resolve(strict=True)
+                            )
+                        except OSError:
+                            abs_cand = None
+                        if abs_cand is not None and abs_cand.is_relative_to(root):
+                            return _relativize_posix(abs_cand, root)
                     norm = candidate
                     break
 
-    # Normalize absolute paths (native or POSIX/Docker/CI paths on Windows) to repo-relative POSIX paths.
+    # Normalize absolute paths (native, POSIX/Docker/CI, or Windows drive paths on POSIX)
+    # to repo-relative POSIX paths.
+    norm, is_abs_like = _normalize_absolute_like(norm)
     if root is not None:
         raw_p = Path(norm)
-        if raw_p.is_absolute() or norm.startswith("/"):
+        if raw_p.is_absolute() or is_abs_like:
             if raw_p.is_absolute():
                 rel = _relativize_posix(raw_p, root)
                 if rel != norm:
                     return rel
-            # Also try CI container prefixes like /github/workspace/<rel> or /app/<rel>
+            # Try CI/Docker/Windows prefixes like /github/workspace/<rel>, /app/<rel>, C:/work/<rel>
             remapped = _strip_ci_prefix(norm, root)
             if remapped is not None:
                 return remapped
@@ -348,7 +389,7 @@ def remap_path_with_config(
                 cleaned = cleaned[2:]
             return cleaned
 
-    cleaned = posixpath.normpath(norm)
+    cleaned = norm if is_abs_like else posixpath.normpath(norm)
     return cleaned[2:] if cleaned.startswith("./") else cleaned
 
 
@@ -376,12 +417,23 @@ def _relativize_posix(path: Path, root: Path) -> str:
 
 
 def _strip_ci_prefix(norm_path: str, root: Path) -> str | None:
-    """Attempt to map an unreachable absolute CI/Docker path onto an existing repo file."""
-    parts = [p for p in norm_path.split("/") if p]
-    for idx in range(1, len(parts)):
+    """Attempt to map an unreachable absolute CI/Docker/Windows path onto a repo-contained file."""
+    root_resolved = root.resolve()
+    drive_match = _WINDOWS_DRIVE_RE.match(norm_path)
+    stripped = "/" + drive_match.group(1) if drive_match is not None else norm_path
+    collapsed = posixpath.normpath(stripped)
+    parts = [p for p in collapsed.split("/") if p and p not in {".", ".."}]
+    # Try stripping leading directory prefixes (starting at idx=0 when a Windows drive was stripped
+    # so `C:/src/pkg/mod.py` -> `src/pkg/mod.py` also resolves, and idx>=1 for POSIX prefixes).
+    start_idx = 0 if drive_match is not None else 1
+    for idx in range(start_idx, len(parts)):
         suffix = "/".join(parts[idx:])
-        if (root / suffix).is_file():
-            return suffix
+        try:
+            resolved = (root_resolved / suffix).resolve(strict=True)
+        except OSError:
+            continue
+        if resolved.is_file() and resolved.is_relative_to(root_resolved):
+            return resolved.relative_to(root_resolved).as_posix()
     return None
 
 

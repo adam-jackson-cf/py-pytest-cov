@@ -59,6 +59,14 @@ def _safe_nonneg_int(val: Any, default: int) -> int:
     return val if (type(val) is int and val >= 0) else default
 
 
+def _is_contained_file(candidate: Path, root: Path) -> bool:
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        return False
+    return resolved.is_file() and resolved.is_relative_to(root)
+
+
 def _validate_safe_xml_bytes(raw: bytes, source: Path) -> None:
     """Reject XML inputs containing DOCTYPE or ENTITY declarations before parsing."""
     if _UNSAFE_XML_BYTES_RE.search(raw):
@@ -84,7 +92,12 @@ def parse_coverage_json(
 ) -> CoverageReport:
     """Parse ``coverage json`` or ``coverage-summary.json`` into a CoverageReport."""
     p = Path(path).resolve()
-    data: dict[str, Any] = json.loads(p.read_text(encoding="utf-8"))
+    raw_data: Any = json.loads(p.read_text(encoding="utf-8-sig"))
+    if not isinstance(raw_data, dict):
+        raise ValueError(
+            f"Expected JSON object at root of coverage file '{p}', got {type(raw_data).__name__}"
+        )
+    data: dict[str, Any] = raw_data
     root = repo_root.resolve() if repo_root is not None else p.parent
 
     # Handle coverage.py JSON format (`{"meta": ..., "files": {...}, "totals": {...}}`)
@@ -253,16 +266,16 @@ def parse_cobertura_xml(
             if src_path.is_absolute() or src_norm.startswith("/"):
                 cand_str = f"{src_norm.rstrip('/')}/{filename.lstrip('/')}"
                 remapped_cand = remap_path_with_config(cand_str, config, root)
-                if (root / remapped_cand).is_file():
+                if _is_contained_file(root / remapped_cand, root):
                     resolved_candidate = remapped_cand
                     break
-                if src_path.is_absolute() and (src_path / filename).is_file():
-                    resolved_candidate = str(src_path / filename)
+                if src_path.is_absolute() and _is_contained_file(src_path / filename, root):
+                    resolved_candidate = str((src_path / filename).resolve())
                     break
             else:
                 joined = root / src_path / filename
-                if joined.is_file():
-                    resolved_candidate = str(joined)
+                if _is_contained_file(joined, root):
+                    resolved_candidate = str(joined.resolve())
                     break
         rel = remap_path_with_config(resolved_candidate, config, root)
 

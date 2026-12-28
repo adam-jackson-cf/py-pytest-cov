@@ -2,6 +2,14 @@
 
 All notable changes to `py-pytest-cov` are documented in this file.
 
+## [0.1.2] - 2026-12-28
+
+### Fixed
+- `parse_coverage_sqlite`: wrap `sqlite3.Error` (corrupt, truncated, or legacy v4 text `.coverage` files) into `ValueError`, open via percent-encoded `Path.as_uri()` with `?mode=ro&immutable=1` (handling `?`, `#`, `%` in paths), and reject symlinked `-wal`/`-shm`/`-journal` sidecars.
+- `parse_coverage_json`: validate JSON root is a dict (raising `ValueError` instead of `AttributeError` on list/string roots) and decode using `utf-8-sig` to tolerate UTF-8 BOM.
+- `parse_coverage_sqlite` & `load_coverage_config`: enforce strict `repo_root` containment (`resolved.is_relative_to(repo_root)`) when resolving source files and discovering/loading relative config files, removing CWD fallbacks and rejecting symlinks escaping `repo_root`.
+- `remap_path_with_config`: normalize `..` segments before probing repo files and handle Windows drive prefixes (`C:\...`) cleanly on POSIX without escaping `repo_root`.
+
 ## [0.1.1] - 2026-12-28
 
 ### Fixed

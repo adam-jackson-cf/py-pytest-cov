@@ -295,3 +295,115 @@ def test_parse_cobertura_xml_resolves_relative_sources_against_repo_root_not_cwd
     assert rep.files[0].executed_lines == (1,)
     assert rep.files[0].missing_lines == (2,)
 
+
+def test_parse_coverage_sqlite_wraps_corrupt_and_legacy_v4_as_value_error(tmp_path: Path) -> None:
+    corrupt = tmp_path / ".coverage.corrupt"
+    corrupt.write_bytes(b"SQLite format 3\x00" + b"\xff" * 64)
+    with pytest.raises(ValueError):
+        parse_coverage_sqlite(corrupt, repo_root=tmp_path)
+
+    legacy_v4 = tmp_path / ".coverage.v4"
+    legacy_v4.write_text('!coverage.py: This is a private format{"lines":{}}', encoding="utf-8")
+    with pytest.raises(ValueError):
+        parse_coverage_sqlite(legacy_v4, repo_root=tmp_path)
+
+
+def test_parse_coverage_sqlite_handles_special_uri_chars_and_rejects_symlink_sidecar(
+    tmp_path: Path,
+) -> None:
+    # Directory containing `%`, `#`, and space (and `?` on POSIX; skip `?` on Windows)
+    special_name = "dir%20#hash" if Path("C:/").anchor else "dir?q#hash%25"
+    repo = tmp_path / special_name
+    mod = repo / "pkg" / "mod.py"
+    mod.parent.mkdir(parents=True)
+    mod.write_text("x = 1\ny = 2\n", encoding="utf-8")
+
+    db = repo / ".coverage"
+    _create_synthetic_sqlite(db, {str(mod): [1]})
+    rep = parse_coverage_sqlite(db, repo_root=repo)
+    assert rep.summary.statements_total == 2
+    assert rep.summary.statements_covered == 1
+
+    # Symlinked -wal sidecar must be rejected
+    outside = tmp_path / "outside.wal"
+    outside.write_bytes(b"")
+    wal_symlink = Path(f"{db}-wal")
+    try:
+        wal_symlink.symlink_to(outside)
+    except OSError:
+        return  # Windows without symlink privileges
+    with pytest.raises(ValueError, match="symlinked sidecar"):
+        parse_coverage_sqlite(db, repo_root=repo)
+
+
+@pytest.mark.parametrize("payload", ["[]", '"hello"', "123", "null"])
+def test_parse_coverage_json_rejects_non_dict_root(tmp_path: Path, payload: str) -> None:
+    bad = tmp_path / "bad.json"
+    bad.write_text(payload, encoding="utf-8")
+    with pytest.raises(ValueError, match="JSON object"):
+        parse_coverage_json(bad, repo_root=tmp_path)
+
+
+def test_parse_coverage_json_tolerates_utf8_bom(tmp_path: Path) -> None:
+    bom_json = tmp_path / "bom.json"
+    bom_json.write_bytes(
+        b"\xef\xbb\xbf"
+        + json.dumps(
+            {
+                "meta": {"format": 3, "branch_coverage": False},
+                "files": {
+                    "src/a.py": {
+                        "executed_lines": [1, 2],
+                        "missing_lines": [],
+                        "summary": {"num_statements": 2, "covered_lines": 2},
+                    }
+                },
+            }
+        ).encode("utf-8")
+    )
+    rep = parse_coverage_json(bom_json, repo_root=tmp_path)
+    assert rep.summary.statements_total == 2
+    assert rep.summary.statements_covered == 2
+
+
+def test_parse_coverage_sqlite_enforces_strict_repo_root_containment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    secret_src = outside_dir / "secret.py"
+    secret_src.write_text("a = 1\nb = 2\nc = 3\nd = 4\n", encoding="utf-8")
+
+    # Symlink inside repo pointing outside repo_root
+    escape_link = repo / "escape.py"
+    has_symlink = True
+    try:
+        escape_link.symlink_to(secret_src)
+    except OSError:
+        has_symlink = False
+
+    # Also test CWD fallback isolation: put a file matching relative name in CWD outside repo_root
+    cwd_dir = tmp_path / "cwd_trap"
+    cwd_dir.mkdir()
+    (cwd_dir / "trap.py").write_text("x = 1\ny = 2\nz = 3\n", encoding="utf-8")
+    monkeypatch.chdir(cwd_dir)
+
+    db = repo / ".coverage"
+    entries: dict[str, list[int]] = {
+        str(secret_src): [1],
+        "trap.py": [1],
+    }
+    if has_symlink:
+        entries[str(escape_link)] = [1]
+    _create_synthetic_sqlite(db, entries)
+
+    rep = parse_coverage_sqlite(db, repo_root=repo)
+    fmap = rep.file_map()
+    # None of the external, symlink-escaped, or CWD-trap files may be read from disk!
+    for f in fmap.values():
+        assert f.classification_reason == "source_missing_fallback"
+        assert f.statements_total == 1  # Only executed line count from DB, not 3/4 lines from disk!
+
+

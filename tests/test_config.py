@@ -150,3 +150,58 @@ def test_include_omit_and_source_scope(tmp_path: Path) -> None:
 
     assert is_in_source_scope("src/app/core/engine.py", cfg, tmp_path)
     assert not is_in_source_scope("scripts/deploy.py", cfg, tmp_path)
+
+
+def test_windows_drive_remapping_and_dotdot_normalization(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    src_file = repo / "src" / "mypkg" / "core.py"
+    src_file.parent.mkdir(parents=True)
+    src_file.write_text("x = 1\n", encoding="utf-8")
+
+    # Outside file that must NEVER be matched via `..` traversal
+    outside = tmp_path / "secret.py"
+    outside.write_text("SECRET = 1\n", encoding="utf-8")
+
+    cfg = CoverageConfig(config_root=repo)
+    assert (
+        remap_path_with_config(r"C:\Users\runner\work\repo\src\mypkg\core.py", cfg, repo)
+        == "src/mypkg/core.py"
+    )
+    assert (
+        remap_path_with_config(r"D:\src\mypkg\..\mypkg\core.py", cfg, repo)
+        == "src/mypkg/core.py"
+    )
+    assert (
+        remap_path_with_config("/github/workspace/a/../src/mypkg/core.py", cfg, repo)
+        == "src/mypkg/core.py"
+    )
+    # Traversal attempt outside repo must not map onto outside file
+    remapped_escape = remap_path_with_config("/app/../../secret.py", cfg, repo)
+    assert remapped_escape != "secret.py"
+
+
+def test_load_coverage_config_rejects_symlink_and_relative_escape(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside_cfg = tmp_path / "outside.coveragerc"
+    outside_cfg.write_text("[report]\nfail_under = 99\n", encoding="utf-8")
+
+    symlink_rc = repo / ".coveragerc"
+    try:
+        symlink_rc.symlink_to(outside_cfg)
+    except OSError:
+        return  # Windows without symlink privileges
+
+    # Auto-discovered symlink escaping repo_root must be ignored
+    cfg = load_coverage_config(repo)
+    assert cfg.config_path is None
+    assert cfg.fail_under is None
+
+    # Explicit relative config_file escaping repo_root must raise ValueError
+    try:
+        load_coverage_config(repo, config_file="../outside.coveragerc")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Expected ValueError for escaping relative config_file")
+

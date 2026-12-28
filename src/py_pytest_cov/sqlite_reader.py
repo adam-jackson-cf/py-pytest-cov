@@ -66,76 +66,107 @@ def _read_single_sqlite_db(db_path: Path) -> tuple[dict[str, str], dict[str, _Ra
     if not db_path.is_file():
         raise FileNotFoundError(f"Coverage SQLite database not found: {db_path}")
 
-    uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
+    resolved_db = db_path.resolve()
+    # Reject symlinked SQLite sidecar files before opening.
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = Path(f"{resolved_db}{suffix}")
+        if sidecar.is_symlink():
+            raise ValueError(f"Refusing to open coverage SQLite DB with symlinked sidecar: {sidecar}")
+
+    # Use RFC 8089 percent-encoded file:// URI (handles `?`, `#`, `%`, spaces, Windows drives)
+    # with read-only immutable mode so SQLite neither writes nor reads external sidecars.
+    uri = f"{resolved_db.as_uri()}?mode=ro&immutable=1"
     try:
-        tables = {
-            row[0]
-            for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            ).fetchall()
-        }
-        if "file" not in tables:
-            raise ValueError(f"Not a valid coverage.py SQLite database (missing 'file' table): {db_path}")
+        conn = sqlite3.connect(uri, uri=True)
+    except sqlite3.Error as exc:
+        raise ValueError(f"Invalid or unreadable coverage.py SQLite database '{db_path}': {exc}") from exc
 
-        meta: dict[str, str] = {}
-        if "meta" in tables:
-            for k, v in conn.execute("SELECT key, value FROM meta").fetchall():
-                meta[str(k)] = str(v)
+    try:
+        try:
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            if "file" not in tables:
+                raise ValueError(
+                    f"Not a valid coverage.py SQLite database (missing 'file' table): {db_path}"
+                )
 
-        file_id_to_path: dict[int, str] = {}
-        raw_by_path: dict[str, _RawFileData] = {}
-        for fid, fpath in conn.execute("SELECT id, path FROM file").fetchall():
-            path_str = str(fpath)
-            file_id_to_path[int(fid)] = path_str
-            raw_by_path[path_str] = _RawFileData(
-                raw_paths={path_str},
-                lines=set(),
-                arcs=set(),
-                contexts=set(),
-            )
+            meta: dict[str, str] = {}
+            if "meta" in tables:
+                for k, v in conn.execute("SELECT key, value FROM meta").fetchall():
+                    meta[str(k)] = str(v)
 
-        context_id_to_name: dict[int, str] = {}
-        if "context" in tables:
-            for cid, cname in conn.execute("SELECT id, context FROM context").fetchall():
-                context_id_to_name[int(cid)] = str(cname)
+            file_id_to_path: dict[int, str] = {}
+            raw_by_path: dict[str, _RawFileData] = {}
+            for fid, fpath in conn.execute("SELECT id, path FROM file").fetchall():
+                path_str = str(fpath)
+                file_id_to_path[int(fid)] = path_str
+                raw_by_path[path_str] = _RawFileData(
+                    raw_paths={path_str},
+                    lines=set(),
+                    arcs=set(),
+                    contexts=set(),
+                )
 
-        if "line_bits" in tables:
-            for fid, cid, blob in conn.execute(
-                "SELECT file_id, context_id, numbits FROM line_bits"
-            ).fetchall():
-                lb_path = file_id_to_path.get(int(fid))
-                if lb_path is None:
-                    continue
-                entry = raw_by_path[lb_path]
-                if isinstance(blob, (bytes, bytearray, memoryview)):
-                    entry.lines.update(numbits_to_nums(bytes(blob)))
-                ctx = context_id_to_name.get(int(cid), "")
-                if ctx:
-                    entry.contexts.add(ctx)
+            context_id_to_name: dict[int, str] = {}
+            if "context" in tables:
+                for cid, cname in conn.execute("SELECT id, context FROM context").fetchall():
+                    context_id_to_name[int(cid)] = str(cname)
 
-        if "arc" in tables:
-            for fid, cid, fromno, tono in conn.execute(
-                "SELECT file_id, context_id, fromno, tono FROM arc"
-            ).fetchall():
-                arc_path = file_id_to_path.get(int(fid))
-                if arc_path is None:
-                    continue
-                entry = raw_by_path[arc_path]
-                f_ln = int(fromno)
-                t_ln = int(tono)
-                entry.arcs.add((f_ln, t_ln))
-                if f_ln > 0:
-                    entry.lines.add(f_ln)
-                if t_ln > 0:
-                    entry.lines.add(t_ln)
-                ctx = context_id_to_name.get(int(cid), "")
-                if ctx:
-                    entry.contexts.add(ctx)
+            if "line_bits" in tables:
+                for fid, cid, blob in conn.execute(
+                    "SELECT file_id, context_id, numbits FROM line_bits"
+                ).fetchall():
+                    lb_path = file_id_to_path.get(int(fid))
+                    if lb_path is None:
+                        continue
+                    entry = raw_by_path[lb_path]
+                    if isinstance(blob, (bytes, bytearray, memoryview)):
+                        entry.lines.update(numbits_to_nums(bytes(blob)))
+                    ctx = context_id_to_name.get(int(cid), "")
+                    if ctx:
+                        entry.contexts.add(ctx)
+
+            if "arc" in tables:
+                for fid, cid, fromno, tono in conn.execute(
+                    "SELECT file_id, context_id, fromno, tono FROM arc"
+                ).fetchall():
+                    arc_path = file_id_to_path.get(int(fid))
+                    if arc_path is None:
+                        continue
+                    entry = raw_by_path[arc_path]
+                    f_ln = int(fromno)
+                    t_ln = int(tono)
+                    entry.arcs.add((f_ln, t_ln))
+                    if f_ln > 0:
+                        entry.lines.add(f_ln)
+                    if t_ln > 0:
+                        entry.lines.add(t_ln)
+                    ctx = context_id_to_name.get(int(cid), "")
+                    if ctx:
+                        entry.contexts.add(ctx)
+        except sqlite3.Error as exc:
+            raise ValueError(
+                f"Corrupt or unreadable coverage.py SQLite database '{db_path}': {exc}"
+            ) from exc
     finally:
         conn.close()
 
     return meta, raw_by_path
+
+
+def _contained_file(candidate: Path, root_resolved: Path) -> Path | None:
+    """Return resolved file path iff it exists and stays strictly within root_resolved."""
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        return None
+    if not resolved.is_file() or not resolved.is_relative_to(root_resolved):
+        return None
+    return resolved
 
 
 def _resolve_source_path(
@@ -143,11 +174,30 @@ def _resolve_source_path(
     raw_paths: set[str],
     repo_root: Path | None,
 ) -> Path | None:
-    """Locate the Python source file on disk for statement/branch analysis."""
+    """Locate the Python source file on disk for statement/branch analysis.
+
+    When ``repo_root`` is provided, strictly enforces containment within ``repo_root``
+    (rejecting CWD fallbacks, raw external paths, and symlinks escaping ``repo_root``).
+    """
     if repo_root is not None:
-        cand = repo_root / remapped_rel
-        if cand.is_file():
-            return cand
+        root_resolved = repo_root.resolve()
+        remapped_p = Path(remapped_rel)
+        if not remapped_p.is_absolute() and not remapped_rel.startswith("/"):
+            found = _contained_file(root_resolved / remapped_p, root_resolved)
+            if found is not None:
+                return found
+        else:
+            found = _contained_file(remapped_p, root_resolved)
+            if found is not None:
+                return found
+        for raw in sorted(raw_paths):
+            raw_p = Path(raw)
+            if raw_p.is_absolute():
+                found = _contained_file(raw_p, root_resolved)
+                if found is not None:
+                    return found
+        return None
+
     remapped_p = Path(remapped_rel)
     if remapped_p.is_file():
         return remapped_p
