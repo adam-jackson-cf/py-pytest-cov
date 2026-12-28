@@ -2,6 +2,13 @@
 
 All notable changes to `py-pytest-cov` are documented in this file.
 
+## [0.1.1] - 2026-12-28
+
+### Fixed
+- `parse_coverage_json`: reject booleans (`True`/`False`) and non-positive integers in `executed_lines`, `missing_lines`, `excluded_lines`, branch arc pairs, and summary counts.
+- `parse_cobertura_xml`: reject unsafe `<!DOCTYPE` and `<!ENTITY` declarations (raising `UnsafeXmlError`, a `ValueError` subclass) before XML parsing, covering UTF-8 and UTF-16 inputs.
+- `parse_cobertura_xml`: resolve relative `<sources><source>` entries against `repo_root` (instead of process CWD) and normalize CI/Docker `<source>` prefixes cleanly.
+
 ## [0.1.0] - 2026-12-27
 
 ### Added

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 from .analyzer import analyze_repository, discover_coverage_artifacts
 from .ast_analyzer import SourceAnalysis, analyze_python_statements
@@ -30,6 +30,7 @@ from .models import (
     TestLink,
 )
 from .parsers import (
+    UnsafeXmlError,
     merge_reports,
     parse_cobertura_xml,
     parse_coverage_json,
@@ -60,6 +61,7 @@ __all__ = [
     "RepoReachabilityResult",
     "SourceAnalysis",
     "TestLink",
+    "UnsafeXmlError",
     "__version__",
     "analyze_python_statements",
     "analyze_repository",

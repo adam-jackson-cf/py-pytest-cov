@@ -6,7 +6,10 @@ import json
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from py_pytest_cov import (
+    UnsafeXmlError,
     combine_coverage_sqlite,
     format_text_report,
     merge_reports,
@@ -194,3 +197,101 @@ def test_parse_cobertura_xml_and_lcov_and_merge(tmp_path: Path) -> None:
     assert merged.summary.statements_total == 4
     assert merged.summary.statements_covered == 4
     assert merged.summary.statement_coverage_pct == 100.0
+
+
+def test_parse_coverage_json_rejects_booleans_and_non_positive_lines(tmp_path: Path) -> None:
+    cov_json = tmp_path / "malformed.json"
+    cov_json.write_text(
+        json.dumps(
+            {
+                "meta": {"format": 3, "branch_coverage": True},
+                "files": {
+                    "src/a.py": {
+                        "executed_lines": [5, True, False, 0, -2, "7", 5],
+                        "missing_lines": [6, True, 0, -1],
+                        "excluded_lines": [10, False, 0, -4],
+                        "executed_branches": [[5, 6], [True, 6], [5, False], [0, 6], [5, 0], [5, -1]],
+                        "missing_branches": [[6, 7], [False, 7], [-2, 7]],
+                        "summary": {
+                            "num_statements": True,
+                            "covered_lines": False,
+                        },
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    rep = parse_coverage_json(cov_json, repo_root=tmp_path)
+    assert len(rep.files) == 1
+    f = rep.files[0]
+    assert f.executed_lines == (5,)
+    assert f.missing_lines == (6,)
+    assert f.excluded_lines == (10,)
+    assert f.executed_branches == ((5, -1), (5, 6))
+    assert f.missing_branches == ((6, 7),)
+    assert f.statements_total == 2
+    assert f.statements_covered == 1
+    assert f.branches_total == 3
+    assert f.branches_covered == 2
+
+
+@pytest.mark.parametrize(
+    ("payload", "encoding"),
+    [
+        ('<?xml version="1.0"?><!DOCTYPE coverage [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><coverage/>', "utf-8"),
+        ('<?xml version="1.0"?><!doctype coverage><coverage/>', "utf-8"),
+        ('<?xml version="1.0"?><!ENTITY foo "bar"><coverage/>', "utf-8"),
+        ('<?xml version="1.0"?><!DOCTYPE coverage><coverage/>', "utf-16"),
+    ],
+)
+def test_parse_cobertura_xml_rejects_doctype_and_entity(
+    tmp_path: Path, payload: str, encoding: str
+) -> None:
+    xml_path = tmp_path / "unsafe.xml"
+    xml_path.write_bytes(payload.encode(encoding))
+    with pytest.raises(UnsafeXmlError) as exc_info:
+        parse_cobertura_xml(xml_path, repo_root=tmp_path)
+    assert isinstance(exc_info.value, ValueError)
+
+
+def test_parse_cobertura_xml_resolves_relative_sources_against_repo_root_not_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    other_cwd = tmp_path / "elsewhere"
+    other_cwd.mkdir()
+    src_file = repo / "src" / "pkg" / "mod.py"
+    src_file.parent.mkdir(parents=True)
+    src_file.write_text("x = 1\ny = 2\n", encoding="utf-8")
+
+    xml_path = repo / "coverage.xml"
+    xml_path.write_text(
+        """<?xml version="1.0" ?>
+<coverage version="7.13.1">
+  <sources><source>src</source></sources>
+  <packages>
+    <package name="pkg">
+      <classes>
+        <class name="mod.py" filename="pkg/mod.py">
+          <lines>
+            <line number="1" hits="1"/>
+            <line number="2" hits="0"/>
+          </lines>
+        </class>
+      </classes>
+    </package>
+  </packages>
+</coverage>
+""",
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(other_cwd)
+    assert Path.cwd().resolve() == other_cwd.resolve()
+
+    rep = parse_cobertura_xml(xml_path, repo_root=repo)
+    assert [f.path for f in rep.files] == ["src/pkg/mod.py"]
+    assert rep.files[0].executed_lines == (1,)
+    assert rep.files[0].missing_lines == (2,)
+

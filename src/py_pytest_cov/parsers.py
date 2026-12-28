@@ -21,6 +21,59 @@ from .models import (
 )
 
 _COND_COV_RE = re.compile(r"\((\d+)/(\d+)\)")
+_UNSAFE_XML_BYTES_RE = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_UNSAFE_XML_TEXT_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+
+
+class UnsafeXmlError(ValueError):
+    """Raised when an XML coverage artifact contains unsafe DOCTYPE or ENTITY declarations."""
+
+
+def _clean_positive_lines(raw: Any) -> tuple[int, ...]:
+    """Filter JSON line lists to strictly positive integers, rejecting booleans and <= 0."""
+    if not isinstance(raw, list):
+        return ()
+    return tuple(sorted({x for x in raw if type(x) is int and x > 0}))
+
+
+def _clean_branch_arcs(raw: Any) -> tuple[tuple[int, int], ...]:
+    """Filter JSON branch arc pairs, rejecting booleans, non-positive origins, and 0 targets."""
+    if not isinstance(raw, list):
+        return ()
+    cleaned: set[tuple[int, int]] = set()
+    for pair in raw:
+        if (
+            isinstance(pair, list)
+            and len(pair) == 2
+            and type(pair[0]) is int
+            and type(pair[1]) is int
+            and pair[0] > 0
+            and pair[1] != 0
+        ):
+            cleaned.add((pair[0], pair[1]))
+    return tuple(sorted(cleaned))
+
+
+def _safe_nonneg_int(val: Any, default: int) -> int:
+    """Return val if it is a non-negative int (excluding bool), otherwise default."""
+    return val if (type(val) is int and val >= 0) else default
+
+
+def _validate_safe_xml_bytes(raw: bytes, source: Path) -> None:
+    """Reject XML inputs containing DOCTYPE or ENTITY declarations before parsing."""
+    if _UNSAFE_XML_BYTES_RE.search(raw):
+        raise UnsafeXmlError(
+            f"Unsafe XML declaration (DOCTYPE/ENTITY) rejected in {source}"
+        )
+    # Also decode UTF-16/UTF-8 text so multi-byte encoded declarations cannot bypass byte scanning.
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        decoded = raw.decode("utf-16", errors="replace")
+    else:
+        decoded = raw.decode("utf-8", errors="replace")
+    if _UNSAFE_XML_TEXT_RE.search(decoded):
+        raise UnsafeXmlError(
+            f"Unsafe XML declaration (DOCTYPE/ENTITY) rejected in {source}"
+        )
 
 
 def parse_coverage_json(
@@ -49,30 +102,26 @@ def parse_coverage_json(
             summary_raw = fdata.get("summary")
             summary: dict[str, Any] = summary_raw if isinstance(summary_raw, dict) else {}
 
-            executed_lines = tuple(sorted(int(x) for x in fdata.get("executed_lines", [])))
-            missing_lines = tuple(sorted(int(x) for x in fdata.get("missing_lines", [])))
-            excluded_lines = tuple(sorted(int(x) for x in fdata.get("excluded_lines", [])))
+            executed_lines = _clean_positive_lines(fdata.get("executed_lines"))
+            missing_lines = _clean_positive_lines(fdata.get("missing_lines"))
+            excluded_lines = _clean_positive_lines(fdata.get("excluded_lines"))
 
-            stmts_total = int(
-                summary.get("num_statements", len(executed_lines) + len(missing_lines))
+            stmts_total = _safe_nonneg_int(
+                summary.get("num_statements"), len(executed_lines) + len(missing_lines)
             )
-            stmts_cov = int(summary.get("covered_lines", len(executed_lines)))
+            stmts_cov = _safe_nonneg_int(
+                summary.get("covered_lines"), len(executed_lines)
+            )
 
-            exec_branches = tuple(
-                (int(pair[0]), int(pair[1]))
-                for pair in fdata.get("executed_branches", [])
-                if isinstance(pair, list) and len(pair) == 2
+            exec_branches = _clean_branch_arcs(fdata.get("executed_branches"))
+            miss_branches = _clean_branch_arcs(fdata.get("missing_branches"))
+            branches_total = _safe_nonneg_int(
+                summary.get("num_branches"), len(exec_branches) + len(miss_branches)
             )
-            miss_branches = tuple(
-                (int(pair[0]), int(pair[1]))
-                for pair in fdata.get("missing_branches", [])
-                if isinstance(pair, list) and len(pair) == 2
+            branches_cov = _safe_nonneg_int(
+                summary.get("covered_branches"), len(exec_branches)
             )
-            branches_total = int(
-                summary.get("num_branches", len(exec_branches) + len(miss_branches))
-            )
-            branches_cov = int(summary.get("covered_branches", len(exec_branches)))
-            partial_branches = int(summary.get("num_partial_branches", 0))
+            partial_branches = _safe_nonneg_int(summary.get("num_partial_branches"), 0)
             file_has_arcs = has_arcs or "num_branches" in summary or bool(exec_branches or miss_branches)
 
             combined_pct, stmt_pct, branch_pct = compute_percent(
@@ -128,10 +177,10 @@ def parse_coverage_json(
         lines_obj: dict[str, Any] = lines_raw if isinstance(lines_raw, dict) else {}
         branches_raw = fdata.get("branches")
         branches_obj: dict[str, Any] = branches_raw if isinstance(branches_raw, dict) else {}
-        stmts_total = int(lines_obj.get("total", 0))
-        stmts_cov = int(lines_obj.get("covered", 0))
-        br_total = int(branches_obj.get("total", 0))
-        br_cov = int(branches_obj.get("covered", 0))
+        stmts_total = _safe_nonneg_int(lines_obj.get("total"), 0)
+        stmts_cov = _safe_nonneg_int(lines_obj.get("covered"), 0)
+        br_total = _safe_nonneg_int(branches_obj.get("total"), 0)
+        br_cov = _safe_nonneg_int(branches_obj.get("covered"), 0)
         file_arcs = bool(branches_obj) and br_total > 0
         if file_arcs:
             any_branches = True
@@ -176,7 +225,9 @@ def parse_cobertura_xml(
     """Parse Cobertura ``coverage.xml`` generated by coverage.py / pytest-cov."""
     p = Path(path).resolve()
     root = repo_root.resolve() if repo_root is not None else p.parent
-    xml_root = ET.parse(p).getroot()
+    raw_xml = p.read_bytes()
+    _validate_safe_xml_bytes(raw_xml, p)
+    xml_root = ET.fromstring(raw_xml)
 
     sources = [
         (src.text or "").strip()
@@ -194,13 +245,25 @@ def parse_cobertura_xml(
         if not filename:
             continue
 
-        # Try resolving against Cobertura <source> entries to locate repo-relative path.
+        # Try resolving against Cobertura <source> entries anchored to repo_root (not CWD).
         resolved_candidate = filename
         for src in sources:
-            joined = Path(src) / filename
-            if joined.is_file():
-                resolved_candidate = str(joined)
-                break
+            src_norm = src.replace("\\", "/")
+            src_path = Path(src_norm)
+            if src_path.is_absolute() or src_norm.startswith("/"):
+                cand_str = f"{src_norm.rstrip('/')}/{filename.lstrip('/')}"
+                remapped_cand = remap_path_with_config(cand_str, config, root)
+                if (root / remapped_cand).is_file():
+                    resolved_candidate = remapped_cand
+                    break
+                if src_path.is_absolute() and (src_path / filename).is_file():
+                    resolved_candidate = str(src_path / filename)
+                    break
+            else:
+                joined = root / src_path / filename
+                if joined.is_file():
+                    resolved_candidate = str(joined)
+                    break
         rel = remap_path_with_config(resolved_candidate, config, root)
 
         for line_el in cls.findall("./lines/line"):
@@ -208,6 +271,8 @@ def parse_cobertura_xml(
                 lineno = int(line_el.attrib["number"])
                 hits = int(line_el.attrib.get("hits", "0"))
             except (KeyError, ValueError):
+                continue
+            if lineno <= 0:
                 continue
             prev_hits = file_hits[rel].get(lineno, 0)
             file_hits[rel][lineno] = max(prev_hits, hits)
